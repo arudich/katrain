@@ -193,6 +193,8 @@ class KaTrainGui(Screen, KaTrainBase):
             return
         if self.controls:
             self.controls.timer.paused = True
+            if getattr(self.controls, "note", None) is not None:
+                self.controls.note.focus = False
         if self.pondering:
             self.pondering = False
             if self.engine:
@@ -799,8 +801,6 @@ class KaTrainGui(Screen, KaTrainBase):
         self.last_key_down = keycode
         ctrl_pressed = "ctrl" in modifiers or ("meta" in modifiers and kivy_platform == "macosx")
         shift_pressed = "shift" in modifiers
-        if self.controls.note.focus:
-            return  # when making notes, don't allow keyboard shortcuts
         popup = self.popup_open
         if popup:
             if keycode[1] in [
@@ -828,6 +828,9 @@ class KaTrainGui(Screen, KaTrainBase):
             if getattr(self, "deep_joseki_screen", None) is not None:
                 self.deep_joseki_screen.on_key_down(keycode, modifiers)
             return
+
+        if self.controls.note.focus:
+            return  # when making notes, don't allow keyboard shortcuts
 
         if self.contributing:
             if keycode[1] == Theme.KEY_STOP_CONTRIBUTING:

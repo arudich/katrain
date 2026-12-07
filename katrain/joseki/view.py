@@ -571,13 +571,11 @@ _JOSEKI_KV = """
                     JosekiStageTabButton:
                         id: tab_stage1
                         text: i18n._('deepjoseki:tab:pattern_search')
-                        tooltip_text: 'Set up stones & highlight regions, manage dataset packs, and filter player ranks.'
                         is_active: root.active_stage_tab == 'pattern'
                         on_left_release: root.switch_stage_tab('pattern')
                     JosekiStageTabButton:
                         id: tab_stage3
                         text: i18n._('deepjoseki:tab:joseki_tree')
-                        tooltip_text: 'Explore playable joseki variations across real human games within your MaxLoss threshold.'
                         is_active: root.active_stage_tab == 'tree'
                         on_left_release: root.switch_stage_tab('tree')
 
@@ -598,13 +596,14 @@ _JOSEKI_KV = """
                         is_active: root.sort_expanded
                         height: dp(22)
                         on_left_release: root.toggle_sort_expanded()
-                    JosekiParamLabel:
+                    Label:
                         text: root.sort_summary_text
-                        tooltip_text: 'Active sorting weights applied globally across all filtered games.'
                         font_size: sp(11.5)
                         color: Theme.PLAY_ANALYZE_TAB_COLOR
                         size_hint_x: 1
+                        text_size: self.size
                         halign: 'left'
+                        valign: 'middle'
                         shorten: True
                         shorten_from: 'right'
 
@@ -993,15 +992,16 @@ _JOSEKI_KV = """
                             # Card 3: Matched Games & Turn Spans
                             JosekiSectionCard:
                                 size_hint_y: 1
-                                JosekiParamLabel:
+                                Label:
                                     text: i18n._('deepjoseki:matches_title')
-                                    tooltip_text: 'Click any game (or press Up/Down arrows) to preview it on the board; Left/Right arrows step through moves.'
                                     font_size: sp(13.5)
                                     bold: True
                                     color: Theme.TEXT_COLOR
                                     size_hint_y: None
                                     height: dp(20)
+                                    text_size: self.size
                                     halign: 'left'
+                                    valign: 'middle'
                                     max_lines: 1
                                     shorten: True
                                     shorten_from: 'right'
@@ -1032,15 +1032,16 @@ _JOSEKI_KV = """
                                 size_hint_y: None
                                 height: dp(184)
                                 spacing: dp(5)
-                                JosekiParamLabel:
+                                Label:
                                     text: i18n._('deepjoseki:tree_controls_title')
-                                    tooltip_text: 'Click candidate stones on the board to build a joseki line. Up/Down selects games; Left/Right steps stones or pre-joseki game moves.'
                                     font_size: sp(13.5)
                                     bold: True
                                     color: Theme.TEXT_COLOR
                                     size_hint_y: None
                                     height: dp(20)
+                                    text_size: self.size
                                     halign: 'left'
+                                    valign: 'middle'
                                     max_lines: 1
                                     shorten: True
                                     shorten_from: 'right'
@@ -1174,10 +1175,10 @@ _JOSEKI_KV = """
                                         on_focus: if not self.focus: root.apply_explorer_hover_len()
                                     JosekiActionButton:
                                         text: 'Reload'
-                                        tooltip_text: 'Rebuild the explorer session using updated EvalVis settings.'
+                                        tooltip_text: 'Re-evaluate the current joseki line using updated EvalVis settings.'
                                         height: dp(26)
                                         padding_x: dp(8)
-                                        on_left_release: root.init_explorer_session(force=True)
+                                        on_left_release: root.init_explorer_session(force=True, preserve_line=True)
                                     Widget:
                                         size_hint_x: 1
 
@@ -1369,12 +1370,25 @@ class DeepJosekiScreen(Screen):
         if not self._datasets_initialized:
             self._datasets_initialized = True
             self._reload_datasets_async()
+        if self.active_stage_tab == "tree":
+            if self.explorer_session is not None:
+                eng = getattr(self.katrain, "engine", None) if self.katrain else None
+                self.explorer_session.resume(engine=eng)
+                self._sync_explorer_board_display()
+            elif self.board_widget is not None and self.board_widget.mask_bb != 0 and self.current_matches:
+                self.init_explorer_session(force=False, preserve_line=True)
 
     def on_leave(self, *_args):
         self.active_tooltip_text = ""
+        if self.explorer_session is not None:
+            self.explorer_session.pause()
 
     def _on_window_mouse_pos_tooltip(self, _window, pos) -> None:
-        if not self.get_root_window() or (self.katrain and not self.katrain.is_deep_joseki_active):
+        if (
+            not self.get_root_window()
+            or (self.katrain and not self.katrain.is_deep_joseki_active)
+            or (self.katrain and self.katrain.popup_open is not None)
+        ):
             if self.active_tooltip_text:
                 self.active_tooltip_text = ""
             return
@@ -1387,11 +1401,14 @@ class DeepJosekiScreen(Screen):
                     self.active_tooltip_text = ""
                 return
 
+        bubble_widget = self.ids.get("tooltip_bubble")
         found_tip = ""
         # Depth-first search so child controls take precedence over parent containers
         stack = [self]
         while stack:
             w = stack.pop()
+            if w is bubble_widget:
+                continue
             if getattr(w, "opacity", 1.0) <= 0.01 or getattr(w, "disabled", False):
                 continue
             if w.height <= 1 or w.width <= 1:
@@ -1496,9 +1513,11 @@ class DeepJosekiScreen(Screen):
         return root_node, root_node
 
     def exit_to_main_mode(self, target_mode: Optional[str] = None) -> None:
+        self.active_tooltip_text = ""
         if self.explorer_session is not None:
-            self.explorer_session.close()
-            self.explorer_session = None
+            # Pause (do NOT destroy!) the explorer session so returning from Analysis/Play
+            # preserves the active joseki sequence, arrow-key navigation, and game selection!
+            self.explorer_session.pause()
         if not self.katrain:
             return
         # Only overwrite KaTrain's game state when explicitly switching to Analysis mode;
@@ -1556,9 +1575,13 @@ class DeepJosekiScreen(Screen):
             elif self.explorer_session is None:
                 self.init_explorer_session(force=True)
             else:
+                eng = getattr(self.katrain, "engine", None) if self.katrain else None
+                self.explorer_session.resume(engine=eng)
                 self._sync_explorer_board_display()
         else:
             self.highlight_opacity_val = self._highlight_opacity_setup
+            if self.explorer_session is not None:
+                self.explorer_session.pause()
             if bw is not None and bw.explorer_mode:
                 bw.exit_explorer_mode()
                 if 0 <= self.selected_match_idx < len(self.current_matches):
@@ -2382,7 +2405,16 @@ class DeepJosekiScreen(Screen):
             self.explorer_session.close()
             self.explorer_session = None
 
-    def init_explorer_session(self, force: bool = False) -> None:
+    def _ensure_explorer_ready(self) -> bool:
+        """Ensure `self.explorer_session` exists and is resumed (preserving any displayed joseki line)."""
+        eng = getattr(self.katrain, "engine", None) if self.katrain else None
+        if self.explorer_session is not None:
+            self.explorer_session.resume(engine=eng)
+            return True
+        self.init_explorer_session(force=False, preserve_line=True)
+        return self.explorer_session is not None
+
+    def init_explorer_session(self, force: bool = False, preserve_line: bool = False) -> None:
         bw = self.board_widget
         if bw is None or bw.mask_bb == 0:
             self.tree_status_text = i18n._("deepjoseki:err:empty_region")
@@ -2396,8 +2428,20 @@ class DeepJosekiScreen(Screen):
             return
 
         if self.explorer_session is not None and not force:
+            eng = getattr(self.katrain, "engine", None) if self.katrain else None
+            self.explorer_session.resume(engine=eng)
             self._sync_explorer_board_display()
             return
+
+        prior_seq = ()
+        prior_cursor: Optional[int] = None
+        if preserve_line:
+            if self.explorer_session is not None:
+                prior_seq = tuple(self.explorer_session.full_seq)
+                prior_cursor = self.explorer_session.cursor
+            elif self.explorer_snapshot is not None:
+                prior_seq = tuple(self.explorer_snapshot.full_seq)
+                prior_cursor = self.explorer_snapshot.cursor
 
         self._close_explorer_session()
         max_loss = self._parse_float(self.inp_explorer_max_loss, 2.0, 0.0)
@@ -2429,6 +2473,8 @@ class DeepJosekiScreen(Screen):
             sort_config=self.current_sort_config(),
             eval_cache=self.eval_cache,
             first_player=self.explorer_first_player,
+            initial_seq=prior_seq,
+            initial_cursor=prior_cursor,
             engine=engine,
             on_update=_on_snap,
         )
@@ -2496,13 +2542,11 @@ class DeepJosekiScreen(Screen):
         if self.explorer_pre_offset < 0:
             # Ignore corner joseki clicks while inspecting earlier pre-joseki human moves
             return
-        if self.explorer_session is None:
-            self.init_explorer_session(force=False)
-        if self.explorer_session is not None:
+        if self._ensure_explorer_ready() and self.explorer_session is not None:
             self.explorer_session.play_move(coord)
 
     def explorer_step_left(self, step: int = 1) -> None:
-        if self.explorer_session is None:
+        if not self._ensure_explorer_ready() or self.explorer_session is None:
             return
         snap = self.explorer_snapshot
         # 1. If stones are currently placed on the Joseki line, unplace them first
@@ -2520,7 +2564,7 @@ class DeepJosekiScreen(Screen):
                 self._sync_explorer_board_display()
 
     def explorer_step_right(self, step: int = 1) -> None:
-        if self.explorer_session is None:
+        if not self._ensure_explorer_ready() or self.explorer_session is None:
             return
         # 1. If viewing prior human game moves (`explorer_pre_offset < 0`), step forward toward Joseki head!
         if self.explorer_pre_offset < 0:
@@ -2541,7 +2585,7 @@ class DeepJosekiScreen(Screen):
 
     def explorer_reset_line(self) -> None:
         self.explorer_pre_offset = 0
-        if self.explorer_session is not None:
+        if self._ensure_explorer_ready() and self.explorer_session is not None:
             self.explorer_session.reset_line()
 
     def _apply_explorer_snapshot(self, snap: ExplorerSnapshot) -> None:

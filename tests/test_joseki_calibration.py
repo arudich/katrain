@@ -511,3 +511,53 @@ def test_dataset_pack_toggle_and_exclusive_selection(tmp_path):
     assert ds.enable_all_packs() == 2
     ds2 = JosekiDatasetCollection(datasets_dir=tmp_path)
     assert ds2.reload_all() == 2
+
+
+def test_explorer_pause_resume_preserves_line_and_navigation():
+    mask = build_region_bb([RegionOp((0, 4, 12, 18))])
+    tf = SymmetryTransform(0, False)
+    g0 = _make_indexed_game(0, "Alice", "Bob")
+    spans = [MatchSpan(g0, tf, 3, 5, None)]
+
+    def mock_query_fn(query, cb, _err_cb):
+        vis = int(query["maxVisits"])
+        cb(
+            {
+                "id": query["id"],
+                "rootInfo": {"scoreLead": 0.0, "visits": vis},
+                "moveInfos": [
+                    {"move": "C16", "visits": 5, "scoreLead": 0.0, "order": 0},
+                    {"move": "D15", "visits": 5, "scoreLead": 0.0, "order": 1},
+                    {"move": "C15", "visits": 5, "scoreLead": 0.0, "order": 2},
+                ],
+            },
+            False,
+        )
+
+    sess = JosekiExplorerSession(
+        mask_bb=mask,
+        pattern_spans=spans,
+        params=ExplorerParams(max_line_points_lost=2.0, enable_depth1_prefetch=False, max_turns_per_game=1),
+        first_player="W",
+        query_fn=mock_query_fn,
+    )
+    assert sess.wait_idle(timeout=5.0)
+    assert sess.play_move((2, 15))  # 1: W C16
+    assert sess.play_move((3, 14))  # 2: B D15
+    assert sess.wait_idle(timeout=5.0)
+    assert sess.snapshot().active_seq == [("W", (2, 15)), ("B", (3, 14))]
+
+    # Simulate leaving to Analysis mode and returning to Joseki mode
+    sess.pause()
+    sess.resume()
+    assert sess.wait_idle(timeout=5.0)
+
+    # Arrow-key step_left / step_right and playing the next move continue from move #2!
+    assert sess.step_left()
+    assert sess.snapshot().active_seq == [("W", (2, 15))]
+    assert sess.step_right()
+    assert sess.snapshot().active_seq == [("W", (2, 15)), ("B", (3, 14))]
+    assert sess.play_move((2, 14))  # 3: W C15 continues the line (never resets!)
+    assert sess.wait_idle(timeout=5.0)
+    assert sess.snapshot().active_seq == [("W", (2, 15)), ("B", (3, 14)), ("W", (2, 14))]
+    sess.close()

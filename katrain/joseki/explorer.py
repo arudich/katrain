@@ -603,6 +603,8 @@ class JosekiExplorerSession:
         sort_config: Optional[Any] = None,
         eval_cache: Optional[JosekiEvalCache] = None,
         first_player: Optional[str] = None,
+        initial_seq: Sequence[SeqStep] = (),
+        initial_cursor: Optional[int] = None,
         engine: Optional[Any] = None,
         query_fn: Optional[QueryFn] = None,
         on_update: Optional[Callable[[ExplorerSnapshot], None]] = None,
@@ -634,8 +636,10 @@ class JosekiExplorerSession:
         else:
             self.first_player = "W"
 
-        self.full_seq: List[SeqStep] = []
-        self.cursor: int = 0
+        self.full_seq: List[SeqStep] = list(initial_seq)
+        self.cursor: int = (
+            len(self.full_seq) if initial_cursor is None else max(0, min(len(self.full_seq), int(initial_cursor)))
+        )
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -647,9 +651,10 @@ class JosekiExplorerSession:
 
         self._context_epoch = 0
         self._closed = False
+        self._paused = False
         self._query_counter = 0
-        self._in_flight: Dict[str, Tuple[float, _EvalJob]] = {}
-        self._prefetch_in_flight: Dict[str, Tuple[float, _EvalJob]] = {}
+        self._in_flight: Dict[str, Tuple[float, int, _EvalJob]] = {}
+        self._prefetch_in_flight: Dict[str, Tuple[float, int, _EvalJob]] = {}
         self._hover_pv_inflight: Set[Tuple[BoardKey, SeqKey, Coord, int]] = set()
         self._pending_jobs: Deque[_EvalJob] = deque()
         self._prefetch_jobs: Deque[_EvalJob] = deque()
@@ -800,14 +805,54 @@ class JosekiExplorerSession:
         qids: List[str] = []
         with self._cond:
             self._closed = True
+            self._paused = False
             self._context_epoch += 1
             self._pending_jobs.clear()
             self._prefetch_jobs.clear()
+            self._hover_pv_inflight.clear()
             qids = list(self._in_flight.keys()) + list(self._prefetch_in_flight.keys())
             self._in_flight.clear()
             self._prefetch_in_flight.clear()
             self._cond.notify_all()
         self._cancel_qids(qids)
+
+    def pause(self) -> None:
+        """Suspend background KataGo queries while preserving `full_seq`, `cursor`, and `eval_cache`."""
+        qids: List[str] = []
+        with self._cond:
+            if self._closed or self._paused:
+                return
+            self._paused = True
+            self._context_epoch += 1
+            self._pending_jobs.clear()
+            self._prefetch_jobs.clear()
+            self._hover_pv_inflight.clear()
+            qids = list(self._in_flight.keys()) + list(self._prefetch_in_flight.keys())
+            self._in_flight.clear()
+            self._prefetch_in_flight.clear()
+            self._queries_done = 0
+            self._queries_total = 0
+            self._cond.notify_all()
+        self._cancel_qids(qids)
+
+    def resume(self, engine: Optional[Any] = None) -> None:
+        """Resume evaluations after returning to the Joseki Tree view."""
+        with self._cond:
+            if self._closed:
+                return
+            if engine is not None:
+                self.engine = engine
+            was_paused = self._paused
+            self._paused = False
+            if self._worker_thread is None and (self.engine is not None or self.query_fn is not None):
+                self._worker_thread = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"JosekiExplorer-{self._session_id}",
+                    daemon=True,
+                )
+                self._worker_thread.start()
+        if was_paused:
+            self._schedule_evaluations_for_current_state()
 
     def wait_idle(self, timeout: float = 10.0, include_prefetch: bool = False) -> bool:
         deadline = time.perf_counter() + timeout
@@ -1012,7 +1057,7 @@ class JosekiExplorerSession:
         inflight_key = (bkey, seq_key, coord, t_len)
 
         with self._lock:
-            if self._closed or inflight_key in self._hover_pv_inflight:
+            if self._closed or self._paused or inflight_key in self._hover_pv_inflight:
                 return
             self._hover_pv_inflight.add(inflight_key)
 
@@ -1020,7 +1065,7 @@ class JosekiExplorerSession:
 
         def _step_extend(pv_so_far: List[Coord], hops_left: int) -> None:
             with self._lock:
-                if self._closed:
+                if self._closed or self._paused:
                     self._hover_pv_inflight.discard(inflight_key)
                     return
 
@@ -1519,24 +1564,30 @@ class JosekiExplorerSession:
             new_target: SeqKey = tuple(self.full_seq[: self.cursor])
             self._pending_jobs.clear()
             self._prefetch_jobs.clear()
-            # Promote in-flight prefetch jobs that match `new_target` (or its children) into foreground `_in_flight`;
-            # cancel prefetch jobs for unchosen sibling branches so GPU threads pivot immediately!
-            for pqid, (pts, pjob) in list(self._prefetch_in_flight.items()):
-                if len(pjob.seq_key) >= len(new_target) and pjob.seq_key[: len(new_target)] == new_target:
-                    pjob.is_prefetch = False
-                    self._prefetch_in_flight.pop(pqid, None)
-                    self._in_flight[pqid] = (pts, pjob)
-                else:
-                    self._prefetch_in_flight.pop(pqid, None)
-                    stale_prefetch_qids.append(pqid)
+            if self._paused:
+                self._queries_done = 0
+                self._queries_total = 0
+                snap = self._build_snapshot_unlocked()
+                self._cond.notify_all()
+            else:
+                # Promote in-flight prefetch jobs that match `new_target` (or its children) into foreground `_in_flight`;
+                # cancel prefetch jobs for unchosen sibling branches so GPU threads pivot immediately!
+                for pqid, (pts, pgen, pjob) in list(self._prefetch_in_flight.items()):
+                    if len(pjob.seq_key) >= len(new_target) and pjob.seq_key[: len(new_target)] == new_target:
+                        pjob.is_prefetch = False
+                        self._prefetch_in_flight.pop(pqid, None)
+                        self._in_flight[pqid] = (pts, pgen, pjob)
+                    else:
+                        self._prefetch_in_flight.pop(pqid, None)
+                        stale_prefetch_qids.append(pqid)
 
-            self._queries_done = 0
-            self._queries_total = len(self._in_flight)
-            self._enqueue_needed_jobs_unlocked()
-            if not self._pending_jobs and not self._in_flight and self.params.enable_depth1_prefetch:
-                self._enqueue_depth1_prefetch_unlocked()
-            snap = self._build_snapshot_unlocked()
-            self._cond.notify_all()
+                self._queries_done = 0
+                self._queries_total = len(self._in_flight)
+                self._enqueue_needed_jobs_unlocked()
+                if not self._pending_jobs and not self._in_flight and self.params.enable_depth1_prefetch:
+                    self._enqueue_depth1_prefetch_unlocked()
+                snap = self._build_snapshot_unlocked()
+                self._cond.notify_all()
         if stale_prefetch_qids:
             self._cancel_qids(stale_prefetch_qids)
         if snap is not None and self.on_update is not None:
@@ -1544,14 +1595,14 @@ class JosekiExplorerSession:
 
     def _enqueue_needed_jobs_unlocked(self) -> int:
         """Queue missing `(board_key, seq)` evaluations for the rolling top-`max_games` pool & candidates."""
-        if self.engine is None and self.query_fn is None:
+        if (self.engine is None and self.query_fn is None) or self._paused:
             return 0
 
         epoch = self._context_epoch
         target_seq: SeqKey = tuple(self.full_seq[: self.cursor])
         tol = self.params.max_line_points_lost
         queued_keys: Set[Tuple[BoardKey, SeqKey]] = {(j.board_key, j.seq_key) for j in self._pending_jobs} | {
-            (j.board_key, j.seq_key) for _t, j in self._in_flight.values()
+            (j.board_key, j.seq_key) for _t, _g, j in self._in_flight.values()
         }
         added = 0
 
@@ -1650,7 +1701,7 @@ class JosekiExplorerSession:
             next layer instantaneously from `eval_cache`.
           - Stops strictly at Depth 1 (`len(target_seq) + 1` and its candidate replies).
         """
-        if (self.engine is None and self.query_fn is None) or not self.params.enable_depth1_prefetch:
+        if (self.engine is None and self.query_fn is None) or not self.params.enable_depth1_prefetch or self._paused:
             return 0
 
         epoch = self._context_epoch
@@ -1666,9 +1717,9 @@ class JosekiExplorerSession:
 
         queued_keys: Set[Tuple[BoardKey, SeqKey]] = (
             {(j.board_key, j.seq_key) for j in self._pending_jobs}
-            | {(j.board_key, j.seq_key) for _t, j in self._in_flight.values()}
+            | {(j.board_key, j.seq_key) for _t, _g, j in self._in_flight.values()}
             | {(j.board_key, j.seq_key) for j in self._prefetch_jobs}
-            | {(j.board_key, j.seq_key) for _t, j in self._prefetch_in_flight.values()}
+            | {(j.board_key, j.seq_key) for _t, _g, j in self._prefetch_in_flight.values()}
         )
 
         added = 0
@@ -1835,15 +1886,16 @@ class JosekiExplorerSession:
         return added
 
     def _dispatch_job(self, job: _EvalJob) -> None:
+        eng_gen = int(getattr(self.engine, "query_generation", 0)) if self.engine is not None else 0
         with self._cond:
-            if self._closed or job.epoch != self._context_epoch:
+            if self._closed or self._paused or job.epoch != self._context_epoch:
                 return
             self._query_counter += 1
             qid = f"JOSEKI_EXP:{self._session_id}:{self._query_counter}"
             if job.is_prefetch:
-                self._prefetch_in_flight[qid] = (time.perf_counter(), job)
+                self._prefetch_in_flight[qid] = (time.perf_counter(), eng_gen, job)
             else:
-                self._in_flight[qid] = (time.perf_counter(), job)
+                self._in_flight[qid] = (time.perf_counter(), eng_gen, job)
 
         moves_played = [(pl, coord_to_gtp(c)) for pl, c in job.seq_key]
         base_prio = int(getattr(self.engine, "base_priority", 0)) if self.engine is not None else 0
@@ -1877,9 +1929,9 @@ class JosekiExplorerSession:
                 return
             with self._cond:
                 if qid in self._in_flight:
-                    _, tracked_job = self._in_flight.pop(qid)
+                    _, _, tracked_job = self._in_flight.pop(qid)
                 elif qid in self._prefetch_in_flight:
-                    _, tracked_job = self._prefetch_in_flight.pop(qid)
+                    _, _, tracked_job = self._prefetch_in_flight.pop(qid)
                 else:
                     return
                 self._completed_jobs.append((qid, tracked_job, analysis, False))
@@ -1888,9 +1940,9 @@ class JosekiExplorerSession:
         def _on_err(_err: Optional[Dict[str, Any]] = None) -> None:
             with self._cond:
                 if qid in self._in_flight:
-                    _, tracked_job = self._in_flight.pop(qid)
+                    _, _, tracked_job = self._in_flight.pop(qid)
                 elif qid in self._prefetch_in_flight:
-                    _, tracked_job = self._prefetch_in_flight.pop(qid)
+                    _, _, tracked_job = self._prefetch_in_flight.pop(qid)
                 else:
                     return
                 self._completed_jobs.append((qid, tracked_job, None, True))
@@ -2068,19 +2120,35 @@ class JosekiExplorerSession:
                 if had_completions:
                     self._enqueue_needed_jobs_unlocked()
 
+                if self._paused:
+                    self._cond.wait(timeout=0.05)
+                    continue
+
                 now = time.perf_counter()
                 max_fly = max(1, int(self.params.max_in_flight))
+                cur_eng_gen = int(getattr(self.engine, "query_generation", 0)) if self.engine is not None else 0
 
                 timed_out_qids: List[str] = []
-                for qid, (sent_ts, job) in list(self._in_flight.items()):
-                    if now - sent_ts > max(30.0, self.params.max_time_per_query * 2.5):
+                had_dropped_gen = False
+                for qid, (sent_ts, sent_gen, job) in list(self._in_flight.items()):
+                    if sent_gen != cur_eng_gen:
+                        self._in_flight.pop(qid, None)
+                        self._queries_done += 1
+                        had_dropped_gen = True
+                    elif now - sent_ts > max(30.0, self.params.max_time_per_query * 2.5):
                         self._in_flight.pop(qid, None)
                         self._queries_done += 1
                         timed_out_qids.append(qid)
-                for qid, (sent_ts, _pjob) in list(self._prefetch_in_flight.items()):
-                    if now - sent_ts > max(30.0, self.params.max_time_per_query * 2.5):
+                for qid, (sent_ts, sent_gen, _pjob) in list(self._prefetch_in_flight.items()):
+                    if sent_gen != cur_eng_gen:
+                        self._prefetch_in_flight.pop(qid, None)
+                        had_dropped_gen = True
+                    elif now - sent_ts > max(30.0, self.params.max_time_per_query * 2.5):
                         self._prefetch_in_flight.pop(qid, None)
                         timed_out_qids.append(qid)
+
+                if had_dropped_gen:
+                    self._enqueue_needed_jobs_unlocked()
 
                 # 1. Foreground jobs ALWAYS take strict priority until the loading bar hits 100%!
                 while len(self._in_flight) + len(to_dispatch) < max_fly and self._pending_jobs:
