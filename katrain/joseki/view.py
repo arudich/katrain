@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from kivy.clock import Clock
 from kivy.lang import Builder
@@ -52,6 +52,15 @@ from katrain.joseki.ranks import (
     format_rank_val,
     parse_flexible_rank_input,
     rank_val_to_num_and_tier,
+)
+from katrain.joseki.save_state import (
+    SAVE_EXTENSION,
+    JosekiSaveStore,
+    PatternSpec,
+    SaveStateSummary,
+    default_saves_dir,
+    list_save_states,
+    suggest_save_title,
 )
 from katrain.joseki.sorting import (
     JosekiSortConfig,
@@ -240,6 +249,7 @@ _JOSEKI_KV = """
     inp_rollout_visits: inp_rollout_visits
     inp_explorer_max_games: inp_explorer_max_games
     inp_hover_pv_len: inp_hover_pv_len
+    inp_bfs_depth: inp_bfs_depth
     inp_sort_open: inp_sort_open
     inp_sort_mid: inp_sort_mid
     inp_sort_end: inp_sort_end
@@ -577,9 +587,9 @@ _JOSEKI_KV = """
                         id: tab_stage3
                         text: i18n._('deepjoseki:tab:joseki_tree')
                         is_active: root.active_stage_tab == 'tree'
-                        on_left_release: root.switch_stage_tab('tree')
+                        on_left_release: root.on_tree_tab_clicked()
 
-                # Expandable Sort By Header & Card (applies across all tabs)
+                # Expandable Sort By Header & Save State Bar (applies across all tabs)
                 BGBoxLayout:
                     orientation: 'horizontal'
                     size_hint_y: None
@@ -606,6 +616,12 @@ _JOSEKI_KV = """
                         valign: 'middle'
                         shorten: True
                         shorten_from: 'right'
+                    JosekiChoiceChip:
+                        text: root.save_chip_text
+                        tooltip_text: 'Create, load, or manage continuous Save States for your filter pattern and computed variations.'
+                        is_active: root.has_active_save
+                        height: dp(22)
+                        on_left_release: root.open_save_states_popup()
 
                 ScreenManager:
                     id: sort_sm
@@ -971,7 +987,7 @@ _JOSEKI_KV = """
                                         outline_color: Theme.PLAY_ANALYZE_TAB_COLOR
                                         text_color: Theme.PLAY_ANALYZE_TAB_COLOR
                                         disabled: root.pattern_searching
-                                        on_left_release: root.run_pattern_search_async()
+                                        on_left_release: root.on_search_matches_clicked()
                                     Label:
                                         text: root.search_status_text
                                         font_size: sp(11.5)
@@ -1131,53 +1147,66 @@ _JOSEKI_KV = """
                                     Widget:
                                         size_hint_x: 1
 
-                                # Visits + Max Games (default 25) + Hover PV Length (default 10) + Reload Pool
+                                # Visits + Max Games + Hover PV Length + BFS Precompute Depth (default 1) + Reload
                                 BoxLayout:
                                     size_hint_y: None
                                     height: dp(27)
-                                    spacing: dp(4)
+                                    spacing: dp(3)
                                     JosekiParamLabel:
                                         text: 'EvalVis:'
                                         tooltip_text: 'Target MCTS visits for boundary confirmation & progressive loss stabilization (fast probes resolve clear lines early).'
                                         size_hint_x: None
-                                        width: dp(48)
+                                        width: dp(43)
                                     JosekiParamInput:
                                         id: inp_rollout_visits
                                         text: '24'
                                         tooltip_text: 'Target KataGo visits per position (click Reload after editing).'
                                         size_hint_x: None
-                                        width: dp(38)
+                                        width: dp(31)
                                     JosekiParamLabel:
                                         text: 'MaxG:'
                                         tooltip_text: 'Target number of matching unique games maintained in the active Joseki Tree window (auto-backfills from sorted pool).'
                                         size_hint_x: None
-                                        width: dp(40)
+                                        width: dp(34)
                                     JosekiParamInput:
                                         id: inp_explorer_max_games
                                         text: '25'
                                         tooltip_text: 'Target surviving games shown (default 25; dynamically refills from all filtered games as lines narrow).'
                                         size_hint_x: None
-                                        width: dp(38)
+                                        width: dp(31)
                                         on_text_validate: root.apply_explorer_max_games()
                                         on_focus: if not self.focus: root.apply_explorer_max_games()
                                     JosekiParamLabel:
                                         text: 'Hover:'
                                         tooltip_text: 'Number of variation moves previewed on the board when hovering over a viable candidate stone.'
                                         size_hint_x: None
-                                        width: dp(42)
+                                        width: dp(37)
                                     JosekiParamInput:
                                         id: inp_hover_pv_len
                                         text: '10'
                                         tooltip_text: 'Hover variation preview length in moves (default 10, including tenukis/extensions outside the box).'
                                         size_hint_x: None
-                                        width: dp(36)
+                                        width: dp(29)
                                         on_text_validate: root.apply_explorer_hover_len()
                                         on_focus: if not self.focus: root.apply_explorer_hover_len()
+                                    JosekiParamLabel:
+                                        text: 'BFS:'
+                                        tooltip_text: 'Background Breadth-First Search precompute depth from the current line on screen (0 = off, 1 = default, 2+ = deeper).'
+                                        size_hint_x: None
+                                        width: dp(26)
+                                    JosekiParamInput:
+                                        id: inp_bfs_depth
+                                        text: '1'
+                                        tooltip_text: 'BFS precompute depth from the displayed line (0 skips precompute; >=2 computes deeper layers and saves continuously).'
+                                        size_hint_x: None
+                                        width: dp(26)
+                                        on_text_validate: root.apply_explorer_bfs_depth()
+                                        on_focus: if not self.focus: root.apply_explorer_bfs_depth()
                                     JosekiActionButton:
                                         text: 'Reload'
                                         tooltip_text: 'Re-evaluate the current joseki line using updated EvalVis settings.'
                                         height: dp(26)
-                                        padding_x: dp(8)
+                                        padding_x: dp(7)
                                         on_left_release: root.init_explorer_session(force=True, preserve_line=True)
                                     Widget:
                                         size_hint_x: 1
@@ -1281,6 +1310,7 @@ class DeepJosekiScreen(Screen):
     inp_rollout_visits = ObjectProperty(None, allownone=True)
     inp_explorer_max_games = ObjectProperty(None, allownone=True)
     inp_hover_pv_len = ObjectProperty(None, allownone=True)
+    inp_bfs_depth = ObjectProperty(None, allownone=True)
     inp_sort_open = ObjectProperty(None, allownone=True)
     inp_sort_mid = ObjectProperty(None, allownone=True)
     inp_sort_end = ObjectProperty(None, allownone=True)
@@ -1297,6 +1327,8 @@ class DeepJosekiScreen(Screen):
     sort_thick_target = StringProperty("B")
     sort_thick_active = BooleanProperty(False)
     sort_summary_text = StringProperty("Skill(9p)×1")
+    has_active_save = BooleanProperty(False)
+    save_chip_text = StringProperty("Saves...")
     highlight_opacity_val = NumericProperty(1.0)
     explorer_first_player = StringProperty("W")
     active_tooltip_text = StringProperty("")
@@ -1348,6 +1380,10 @@ class DeepJosekiScreen(Screen):
         self._highlight_opacity_setup: float = 1.0
         self._highlight_opacity_tree: float = 0.45  # Default to Light (45%) in Joseki Tree view!
         self._tooltip_window_bound: bool = False
+        self.active_save_store: Optional[JosekiSaveStore] = None
+        self._declined_save_pattern_key: Optional[Tuple[int, int, int]] = None
+        self._restoring_save_state: bool = False
+        self._preferred_selected_game_id: Optional[str] = None
 
         super().__init__(**kwargs)
         self.board_footer_hint = i18n._("deepjoseki:board_workspace_hint")
@@ -1382,6 +1418,9 @@ class DeepJosekiScreen(Screen):
         self.active_tooltip_text = ""
         if self.explorer_session is not None:
             self.explorer_session.pause()
+        if self.active_save_store is not None:
+            self._sync_save_ui_settings()
+            self.active_save_store.flush_sync()
 
     def _on_window_mouse_pos_tooltip(self, _window, pos) -> None:
         if (
@@ -1703,6 +1742,15 @@ class DeepJosekiScreen(Screen):
         self.header_info_text = (
             f"Quadrant: {quad}  |  Highlight: {pts} pts ({len(bw.region_ops)} boxes, {st_in} stones)"
         )
+        if (
+            not bw.preview_active
+            and not bw.explorer_mode
+            and not self._restoring_save_state
+            and self.active_save_store is not None
+            and not self.active_save_store.pattern.matches(bw.user_black_bb, bw.user_white_bb, bw.mask_bb)
+        ):
+            # Filter pattern changed -> flush & detach old save state (strictly 1 filter pattern per save state!)
+            self.detach_save_state()
 
         if bw.preview_active and bw.preview_data is not None:
             sp_obj = bw.preview_data.span
@@ -2139,6 +2187,7 @@ class DeepJosekiScreen(Screen):
             self._refresh_tree_games_rv()
             if self.active_stage_tab == "tree":
                 self._sync_explorer_board_display()
+        self._sync_save_ui_settings()
 
     def reset_sort_defaults(self) -> None:
         self._updating_rank_widgets = True
@@ -2234,8 +2283,674 @@ class DeepJosekiScreen(Screen):
             include_unranked=bool(self.include_unranked),
         )
 
+    def _current_pattern_spec(self) -> Optional[PatternSpec]:
+        bw = self.board_widget
+        if bw is None:
+            return None
+        return PatternSpec(
+            user_black_bb=bw.user_black_bb,
+            user_white_bb=bw.user_white_bb,
+            mask_bb=bw.mask_bb,
+            region_ops=tuple(bw.region_ops),
+        )
+
+    def _collect_ui_settings_dict(self) -> Dict:
+        seq_raw = []
+        cur_val = 0
+        if self.explorer_session is not None:
+            seq_raw = [[pl, [c[0], c[1]]] for pl, c in self.explorer_session.full_seq]
+            cur_val = int(self.explorer_session.cursor)
+        elif self.explorer_snapshot is not None:
+            seq_raw = [[pl, [c[0], c[1]]] for pl, c in self.explorer_snapshot.full_seq]
+            cur_val = int(self.explorer_snapshot.cursor)
+
+        sel_gid = ""
+        if 0 <= self.selected_tree_game_idx < len(self.explorer_matched_games):
+            sel_gid = self.explorer_matched_games[self.selected_tree_game_idx].game.stable_id
+        elif 0 <= self.selected_match_idx < len(self.current_matches):
+            sel_gid = self.current_matches[self.selected_match_idx].game.stable_id
+
+        return {
+            "min_rank_text": self.inp_min_rank.text if self.inp_min_rank is not None else "30",
+            "min_rank_tier": self.min_rank_tier,
+            "max_rank_text": self.inp_max_rank.text if self.inp_max_rank is not None else "9",
+            "max_rank_tier": self.max_rank_tier,
+            "require_both_ranks": bool(self.require_both_ranks),
+            "include_unranked": bool(self.include_unranked),
+            "allow_handicap": bool(self.allow_handicap),
+            "sort_open_text": self.inp_sort_open.text if self.inp_sort_open is not None else "0",
+            "sort_mid_text": self.inp_sort_mid.text if self.inp_sort_mid is not None else "0",
+            "sort_end_text": self.inp_sort_end.text if self.inp_sort_end is not None else "0",
+            "sort_ideal_text": self.inp_sort_ideal_rank.text if self.inp_sort_ideal_rank is not None else "9",
+            "sort_ideal_tier": self.sort_ideal_tier,
+            "sort_skill_wt_text": self.inp_sort_skill_wt.text if self.inp_sort_skill_wt is not None else "1",
+            "sort_loss_wt_text": self.inp_sort_loss_wt.text if self.inp_sort_loss_wt is not None else "0",
+            "sort_thick_target": self.sort_thick_target,
+            "sort_thick_wt_text": self.inp_sort_thick_wt.text if self.inp_sort_thick_wt is not None else "0",
+            "sort_expanded": bool(self.sort_expanded),
+            "explorer_first_player": self.explorer_first_player,
+            "max_loss_text": self.inp_explorer_max_loss.text if self.inp_explorer_max_loss is not None else "2.0",
+            "min_outside_text": self.inp_min_outside_games.text if self.inp_min_outside_games is not None else "5",
+            "eval_visits_text": self.inp_rollout_visits.text if self.inp_rollout_visits is not None else "24",
+            "max_games_text": self.inp_explorer_max_games.text if self.inp_explorer_max_games is not None else "25",
+            "hover_len_text": self.inp_hover_pv_len.text if self.inp_hover_pv_len is not None else "10",
+            "bfs_depth_text": self.inp_bfs_depth.text if self.inp_bfs_depth is not None else "1",
+            "highlight_opacity_setup": float(self._highlight_opacity_setup),
+            "highlight_opacity_tree": float(self._highlight_opacity_tree),
+            "active_stage_tab": self.active_stage_tab,
+            "full_seq": seq_raw,
+            "cursor": cur_val,
+            "selected_game_id": sel_gid,
+        }
+
+    def _sync_save_ui_settings(self) -> None:
+        if self._restoring_save_state or self.active_save_store is None:
+            return
+        self.active_save_store.update_ui_settings(self._collect_ui_settings_dict())
+
+    def _update_save_chip(self) -> None:
+        st = self.active_save_store
+        if st is None:
+            self.has_active_save = False
+            self.save_chip_text = "Saves..."
+        else:
+            self.has_active_save = True
+            short_t = st.title if len(st.title) <= 15 else (st.title[:14] + "…")
+            self.save_chip_text = f"Save: {short_t}"
+
+    def detach_save_state(self) -> None:
+        st = self.active_save_store
+        self.active_save_store = None
+        self._update_save_chip()
+        if st is not None:
+            st.close()
+
+    def create_and_attach_save_state(
+        self,
+        title: str = "",
+        saves_dir: Optional[Path] = None,
+    ) -> Optional[JosekiSaveStore]:
+        pat = self._current_pattern_spec()
+        if pat is None or pat.mask_bb == 0:
+            return None
+        if self.active_save_store is not None:
+            self.detach_save_state()
+        try:
+            store = JosekiSaveStore.create_new(
+                pattern=pat,
+                title=title,
+                saves_dir=saves_dir,
+            )
+            store.attach_eval_cache(self.eval_cache, seed_existing_from_ram=True)
+            if self.current_matches and self._last_searched_sig is not None:
+                rf = self.current_rank_filter()
+                excl_hc = not bool(self.allow_handicap)
+                scanned_ids = [
+                    g.stable_id
+                    for g in self.datasets.games
+                    if (not excl_hc or not g.is_handicap_or_setup) and rf.matches(g.black_rank, g.white_rank)
+                ]
+                store.record_pattern_scan_results(self.current_matches, scanned_ids)
+            self.active_save_store = store
+            self._declined_save_pattern_key = None
+            self._update_save_chip()
+            self._sync_save_ui_settings()
+            return store
+        except Exception as exc:
+            self.search_status_text = f"Could not create save state: {exc}"
+            return None
+
+    def load_save_state(self, path: Path) -> bool:
+        """Restore a `.jstate` Save State, trusting saved game IDs first and tolerating missing packs."""
+        bw = self.board_widget
+        if bw is None:
+            return False
+        try:
+            store = JosekiSaveStore.open_existing(path)
+        except Exception as exc:
+            self.search_status_text = f"Could not open save file: {exc}"
+            return False
+
+        self._close_explorer_session()
+        if self.active_save_store is not None:
+            self.detach_save_state()
+        self.eval_cache.clear()
+        loaded_nodes, _loaded_pvs = store.attach_eval_cache(self.eval_cache, seed_existing_from_ram=False)
+        self.active_save_store = store
+        self._declined_save_pattern_key = None
+        self._update_save_chip()
+
+        ui = store.ui_settings
+        self._restoring_save_state = True
+        try:
+            bw.load_pattern_spec(
+                user_black_bb=store.pattern.user_black_bb,
+                user_white_bb=store.pattern.user_white_bb,
+                region_ops=list(store.pattern.region_ops),
+                mask_bb=store.pattern.mask_bb,
+            )
+            self.min_rank_tier = str(ui.get("min_rank_tier") or "kyu")
+            self.max_rank_tier = str(ui.get("max_rank_tier") or "pro")
+            if self.inp_min_rank is not None and "min_rank_text" in ui:
+                self.inp_min_rank.text = str(ui["min_rank_text"])
+            if self.inp_max_rank is not None and "max_rank_text" in ui:
+                self.inp_max_rank.text = str(ui["max_rank_text"])
+
+            req_both = bool(ui.get("require_both_ranks", True))
+            incl_unr = bool(ui.get("include_unranked", False))
+            allow_hc = bool(ui.get("allow_handicap", False))
+            self.require_both_ranks = req_both
+            self.include_unranked = incl_unr
+            self.allow_handicap = allow_hc
+            if "both_ranks_toggle" in self.ids:
+                self.ids.both_ranks_toggle.state = "down" if req_both else "normal"
+            if self.include_unranked_toggle is not None:
+                self.include_unranked_toggle.state = "down" if incl_unr else "normal"
+            if self.allow_handicap_toggle is not None:
+                self.allow_handicap_toggle.state = "down" if allow_hc else "normal"
+
+            if self.inp_sort_open is not None and "sort_open_text" in ui:
+                self.inp_sort_open.text = str(ui["sort_open_text"])
+            if self.inp_sort_mid is not None and "sort_mid_text" in ui:
+                self.inp_sort_mid.text = str(ui["sort_mid_text"])
+            if self.inp_sort_end is not None and "sort_end_text" in ui:
+                self.inp_sort_end.text = str(ui["sort_end_text"])
+            if self.inp_sort_ideal_rank is not None and "sort_ideal_text" in ui:
+                self.inp_sort_ideal_rank.text = str(ui["sort_ideal_text"])
+            if "sort_ideal_tier" in ui:
+                self.sort_ideal_tier = str(ui["sort_ideal_tier"])
+            if self.inp_sort_skill_wt is not None and "sort_skill_wt_text" in ui:
+                self.inp_sort_skill_wt.text = str(ui["sort_skill_wt_text"])
+            if self.inp_sort_loss_wt is not None and "sort_loss_wt_text" in ui:
+                self.inp_sort_loss_wt.text = str(ui["sort_loss_wt_text"])
+            if "sort_thick_target" in ui:
+                self.sort_thick_target = str(ui["sort_thick_target"])
+            if self.inp_sort_thick_wt is not None and "sort_thick_wt_text" in ui:
+                self.inp_sort_thick_wt.text = str(ui["sort_thick_wt_text"])
+            self.sort_expanded = bool(ui.get("sort_expanded", False))
+            if "sort_sm" in self.ids:
+                self.ids.sort_sm.current = "open" if self.sort_expanded else "closed"
+
+            self.explorer_first_player = str(ui.get("explorer_first_player") or "W")
+            if self.inp_explorer_max_loss is not None and "max_loss_text" in ui:
+                self.inp_explorer_max_loss.text = str(ui["max_loss_text"])
+            if self.inp_min_outside_games is not None and "min_outside_text" in ui:
+                self.inp_min_outside_games.text = str(ui["min_outside_text"])
+            if self.inp_rollout_visits is not None and "eval_visits_text" in ui:
+                self.inp_rollout_visits.text = str(ui["eval_visits_text"])
+            if self.inp_explorer_max_games is not None and "max_games_text" in ui:
+                self.inp_explorer_max_games.text = str(ui["max_games_text"])
+            if self.inp_hover_pv_len is not None and "hover_len_text" in ui:
+                self.inp_hover_pv_len.text = str(ui["hover_len_text"])
+                self.explorer_hover_pv_len = self._parse_int(self.inp_hover_pv_len, 10, 1)
+            if self.inp_bfs_depth is not None and "bfs_depth_text" in ui:
+                self.inp_bfs_depth.text = str(ui["bfs_depth_text"])
+
+            self._highlight_opacity_setup = float(ui.get("highlight_opacity_setup", 1.0))
+            self._highlight_opacity_tree = float(ui.get("highlight_opacity_tree", 0.45))
+            self.current_sort_config()
+        finally:
+            self._restoring_save_state = False
+
+        saved_seq = []
+        for item in ui.get("full_seq") or []:
+            if isinstance(item, list) and len(item) == 2 and isinstance(item[1], list) and len(item[1]) == 2:
+                saved_seq.append((str(item[0]), (int(item[1][0]), int(item[1][1]))))
+        saved_cursor = int(ui.get("cursor", len(saved_seq)))
+        saved_tab = str(ui.get("active_stage_tab") or "pattern")
+        self._preferred_selected_game_id = str(ui.get("selected_game_id") or "") or None
+
+        if len(self.datasets.games) == 0:
+            self.current_matches = []
+            self._refresh_matches_rv()
+            msg = (
+                f"Restored '{store.title}' ({loaded_nodes:,} cached evals). "
+                f"No active dataset packs loaded — open Dataset Packs to enable/download games."
+            )
+            self.search_status_text = msg
+            self.tree_status_text = msg
+            self.active_stage_tab = saved_tab
+            if self.stage_sm is not None:
+                self.stage_sm.transition = NoTransition()
+                self.stage_sm.current = saved_tab
+            self.highlight_opacity_val = (
+                self._highlight_opacity_tree if saved_tab == "tree" else self._highlight_opacity_setup
+            )
+            return True
+
+        self.run_pattern_search()
+        if saved_tab == "tree" or saved_seq:
+            self.active_stage_tab = "tree"
+            if self.stage_sm is not None:
+                self.stage_sm.transition = NoTransition()
+                self.stage_sm.current = "tree"
+            self.highlight_opacity_val = self._highlight_opacity_tree
+            self.init_explorer_session(
+                force=True,
+                preserve_line=False,
+                explicit_seq=tuple(saved_seq),
+                explicit_cursor=saved_cursor,
+            )
+        else:
+            self.active_stage_tab = "pattern"
+            if self.stage_sm is not None:
+                self.stage_sm.transition = NoTransition()
+                self.stage_sm.current = "pattern"
+            self.highlight_opacity_val = self._highlight_opacity_setup
+            if self._preferred_selected_game_id:
+                for idx, sp in enumerate(self.current_matches):
+                    if sp.game.stable_id == self._preferred_selected_game_id:
+                        self.select_match_index(idx)
+                        break
+                self._preferred_selected_game_id = None
+
+        return True
+
+    def on_search_matches_clicked(self) -> None:
+        bw = self.board_widget
+        if bw is None or bw.mask_bb == 0:
+            self.run_pattern_search_async()
+            return
+        self._maybe_offer_save_for_current_filter(then_continue=lambda: self.run_pattern_search_async())
+
+    def on_tree_tab_clicked(self) -> None:
+        bw = self.board_widget
+        if bw is None or bw.mask_bb == 0 or self.active_stage_tab == "tree":
+            self.switch_stage_tab("tree")
+            return
+        self._maybe_offer_save_for_current_filter(then_continue=lambda: self.switch_stage_tab("tree"))
+
+    def _maybe_offer_save_for_current_filter(self, then_continue) -> None:
+        pat = self._current_pattern_spec()
+        if pat is None or pat.mask_bb == 0:
+            then_continue()
+            return
+        if self.active_save_store is not None and self.active_save_store.pattern.matches(
+            pat.user_black_bb, pat.user_white_bb, pat.mask_bb
+        ):
+            then_continue()
+            return
+        if self.active_save_store is not None:
+            self.detach_save_state()
+        if self._declined_save_pattern_key == pat.key:
+            then_continue()
+            return
+        self._open_offer_save_popup(pat, then_continue=then_continue)
+
+    def _open_offer_save_popup(self, pat: PatternSpec, then_continue) -> None:
+        from kivy.uix.label import Label
+
+        matching_existing = [
+            s
+            for s in list_save_states()
+            if not s.corrupt_error and s.pattern.matches(pat.user_black_bb, pat.user_white_bb, pat.mask_bb)
+        ]
+
+        box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(12))
+        info = Label(
+            text=(
+                "Create a Save State for this filter pattern? Everything computed across all Sort By orders, "
+                "rank tweaks, and Joseki Tree variations will be saved continuously under this pattern."
+            ),
+            size_hint_y=None,
+            height=dp(42),
+            color=Theme.TEXT_COLOR,
+            font_size=sp(12),
+            halign="left",
+            valign="middle",
+        )
+        info.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        box.add_widget(info)
+
+        name_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(30), spacing=dp(8))
+        n_lbl = Label(
+            text="Save Name:",
+            size_hint_x=None,
+            width=dp(82),
+            color=Theme.TEXT_COLOR,
+            font_size=sp(12),
+            halign="right",
+            valign="middle",
+        )
+        n_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        name_inp = TextInput(
+            text=suggest_save_title(pat),
+            multiline=False,
+            size_hint_y=None,
+            height=dp(28),
+            padding=[dp(6), dp(5), dp(6), dp(3)],
+            font_size=sp(12.5),
+            foreground_color=Theme.TEXT_COLOR,
+            background_normal="",
+            background_active="",
+            background_color=Theme.BOX_BACKGROUND_COLOR,
+            cursor_color=Theme.PLAY_ANALYZE_TAB_COLOR,
+        )
+        name_row.add_widget(n_lbl)
+        name_row.add_widget(name_inp)
+        box.add_widget(name_row)
+
+        popup_h = dp(200)
+        popup = Popup(
+            title="Save Filter State?",
+            content=box,
+            size_hint=(None, None),
+            size=(dp(560), popup_h),
+            background_color=Theme.BACKGROUND_COLOR,
+        )
+
+        if matching_existing:
+            popup.height = dp(260)
+            best_ex = matching_existing[0]
+            resume_btn = AutoSizedRectangleButton(
+                text=f"Resume Existing Save: '{best_ex.title}' ({best_ex.eval_node_count:,} cached evals)",
+                size_hint_y=None,
+                height=dp(32),
+                padding_x=dp(14),
+                background_color=Theme.LIGHTER_BACKGROUND_COLOR,
+                outline_color=Theme.PLAY_ANALYZE_TAB_COLOR,
+            )
+
+            def _do_resume(*_a):
+                popup.dismiss()
+                self.load_save_state(best_ex.path)
+                if then_continue is not None and self.active_stage_tab != "tree":
+                    # `load_save_state` already ran search; switch to tree if that was the clicked action!
+                    then_continue()
+
+            resume_btn.bind(on_left_release=_do_resume)
+            box.add_widget(resume_btn)
+
+        box.add_widget(Widget(size_hint_y=1))
+
+        btn_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(34), spacing=dp(10))
+        btn_row.add_widget(Widget(size_hint_x=1))
+        skip_btn = AutoSizedRectangleButton(
+            text="Skip Without Saving",
+            size_hint_y=None,
+            height=dp(32),
+            padding_x=dp(14),
+        )
+        save_btn = AutoSizedRectangleButton(
+            text="Create Save & Continue",
+            size_hint_y=None,
+            height=dp(32),
+            padding_x=dp(16),
+            background_color=Theme.PLAY_ANALYZE_TAB_COLOR,
+            text_color=Theme.BOX_BACKGROUND_COLOR,
+        )
+
+        def _do_create(*_a):
+            popup.dismiss()
+            self.create_and_attach_save_state(title=name_inp.text.strip())
+            then_continue()
+
+        def _do_skip(*_a):
+            popup.dismiss()
+            self._declined_save_pattern_key = pat.key
+            then_continue()
+
+        save_btn.bind(on_left_release=_do_create)
+        skip_btn.bind(on_left_release=_do_skip)
+        name_inp.bind(on_text_validate=_do_create)
+        box.on_submit = _do_create
+
+        btn_row.add_widget(skip_btn)
+        btn_row.add_widget(save_btn)
+        box.add_widget(btn_row)
+        popup.open()
+
+    def open_save_states_popup(self) -> None:
+        from datetime import datetime
+
+        from kivy.uix.label import Label
+
+        box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(12))
+        status_lbl = Label(
+            text="",
+            size_hint_y=None,
+            height=dp(24),
+            color=Theme.TEXT_COLOR,
+            font_size=sp(12),
+            halign="left",
+            valign="middle",
+        )
+        status_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+        # Top row: Create New Save for Current Pattern + Detach Active Save
+        create_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(32), spacing=dp(6))
+        pat_now = self._current_pattern_spec()
+        default_name = (
+            suggest_save_title(pat_now) if (pat_now is not None and pat_now.mask_bb != 0) else "Corner Filter"
+        )
+        new_name_inp = TextInput(
+            text=default_name,
+            multiline=False,
+            size_hint_x=1,
+            size_hint_y=None,
+            height=dp(30),
+            padding=[dp(6), dp(5), dp(6), dp(3)],
+            font_size=sp(12),
+            foreground_color=Theme.TEXT_COLOR,
+            background_normal="",
+            background_active="",
+            background_color=Theme.BOX_BACKGROUND_COLOR,
+            cursor_color=Theme.PLAY_ANALYZE_TAB_COLOR,
+        )
+        create_btn = AutoSizedRectangleButton(
+            text="Save Current Filter",
+            size_hint_y=None,
+            height=dp(30),
+            padding_x=dp(12),
+            disabled=(pat_now is None or pat_now.mask_bb == 0),
+        )
+        detach_btn = AutoSizedRectangleButton(
+            text="Detach Active",
+            size_hint_y=None,
+            height=dp(30),
+            padding_x=dp(10),
+        )
+        create_row.add_widget(new_name_inp)
+        create_row.add_widget(create_btn)
+        create_row.add_widget(detach_btn)
+
+        # Import custom `.jstate` path row
+        imp_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(30), spacing=dp(6))
+        imp_inp = TextInput(
+            hint_text=f"Optional: paste external {SAVE_EXTENSION} file path to load...",
+            multiline=False,
+            size_hint_x=1,
+            size_hint_y=None,
+            height=dp(28),
+            padding=[dp(6), dp(5), dp(6), dp(3)],
+            font_size=sp(11.5),
+            foreground_color=Theme.TEXT_COLOR,
+            background_normal="",
+            background_active="",
+            background_color=Theme.BOX_BACKGROUND_COLOR,
+            cursor_color=Theme.PLAY_ANALYZE_TAB_COLOR,
+        )
+        imp_btn = AutoSizedRectangleButton(
+            text="Load Path",
+            size_hint_y=None,
+            height=dp(28),
+            padding_x=dp(10),
+        )
+        imp_row.add_widget(imp_inp)
+        imp_row.add_widget(imp_btn)
+
+        scroll = ScrollView(size_hint=(1, 1))
+        save_list = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(6))
+        save_list.bind(minimum_height=save_list.setter("height"))
+        scroll.add_widget(save_list)
+
+        close_btn = AutoSizedRectangleButton(
+            text="Close",
+            size_hint_y=None,
+            height=dp(34),
+            padding_x=dp(20),
+            pos_hint={"right": 1.0},
+        )
+
+        box.add_widget(status_lbl)
+        box.add_widget(create_row)
+        box.add_widget(imp_row)
+        box.add_widget(scroll)
+        box.add_widget(close_btn)
+
+        popup = Popup(
+            title=f"Joseki Save States ({default_saves_dir()})",
+            content=box,
+            size_hint=(None, None),
+            size=(dp(800), dp(520)),
+            background_color=Theme.BACKGROUND_COLOR,
+        )
+
+        def _refresh_list() -> None:
+            if self.active_save_store is not None:
+                self._sync_save_ui_settings()
+                self.active_save_store.flush_sync()
+                status_lbl.text = (
+                    f"Active Save: '{self.active_save_store.title}' "
+                    f"({self.active_save_store.approx_eval_count:,} cached evaluations — auto-saving continuously)"
+                )
+            else:
+                status_lbl.text = "No active Save State attached. Load one below or save your current filter:"
+
+            detach_btn.disabled = self.active_save_store is None
+            save_list.clear_widgets()
+            items: List[SaveStateSummary] = list_save_states()
+            if not items:
+                empty_l = Label(
+                    text="No saved states yet. Define a pattern & highlight box and click 'Save Current Filter'.",
+                    size_hint_y=None,
+                    height=dp(44),
+                    color=Theme.MENU_ITEM_SHORTCUT_COLOR,
+                    font_size=sp(12),
+                )
+                save_list.add_widget(empty_l)
+                return
+
+            active_path = self.active_save_store.path if self.active_save_store is not None else None
+            for item in items:
+                is_act = active_path is not None and item.path == active_path
+                card = BGBoxLayout(
+                    orientation="horizontal",
+                    size_hint_y=None,
+                    height=dp(66),
+                    padding=[dp(10), dp(5)],
+                    spacing=dp(8),
+                    background_color=Theme.LIGHTER_BACKGROUND_COLOR if is_act else Theme.BOX_BACKGROUND_COLOR,
+                    outline_color=Theme.PLAY_ANALYZE_TAB_COLOR if is_act else Theme.BUTTON_INACTIVE_COLOR,
+                    outline_width=1.3 if is_act else 1.0,
+                )
+                ib = BoxLayout(orientation="vertical", size_hint_x=1)
+                tag = "  [ACTIVE]" if is_act else ("  [CORRUPT]" if item.corrupt_error else "")
+                ts_str = (
+                    datetime.fromtimestamp(item.updated_at).strftime("%Y-%m-%d %H:%M") if item.updated_at > 0 else ""
+                )
+                tl = Label(
+                    text=f"{item.title}{tag}",
+                    bold=True,
+                    font_size=sp(13),
+                    color=Theme.PLAY_ANALYZE_TAB_COLOR if is_act else Theme.TEXT_COLOR,
+                    halign="left",
+                    valign="bottom",
+                    shorten=True,
+                    shorten_from="right",
+                )
+                tl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+                sub_txt = (
+                    f"Error: {item.corrupt_error}"
+                    if item.corrupt_error
+                    else (
+                        f"Pattern: {item.pattern_desc}  |  {item.eval_node_count:,} evals  "
+                        f"|  {item.matched_game_count:,} matched games  |  Updated {ts_str}"
+                    )
+                )
+                dl = Label(
+                    text=sub_txt,
+                    font_size=sp(11),
+                    color=Theme.MENU_ITEM_SHORTCUT_COLOR,
+                    halign="left",
+                    valign="top",
+                    shorten=True,
+                    shorten_from="right",
+                )
+                dl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+                ib.add_widget(tl)
+                ib.add_widget(dl)
+                card.add_widget(ib)
+
+                if not item.corrupt_error:
+                    load_b = AutoSizedRectangleButton(
+                        text="Loaded" if is_act else "Load",
+                        size_hint_y=None,
+                        height=dp(30),
+                        padding_x=dp(14),
+                        pos_hint={"center_y": 0.5},
+                        disabled=is_act,
+                    )
+
+                    def _do_load(_btn, p=item.path):
+                        popup.dismiss()
+                        self.load_save_state(p)
+
+                    load_b.bind(on_left_release=_do_load)
+                    card.add_widget(load_b)
+
+                del_b = AutoSizedRectangleButton(
+                    text="Delete",
+                    size_hint_y=None,
+                    height=dp(30),
+                    padding_x=dp(10),
+                    pos_hint={"center_y": 0.5},
+                )
+
+                def _do_del(_btn, p=item.path):
+                    if self.active_save_store is not None and self.active_save_store.path == p:
+                        self.detach_save_state()
+                    for suffix in ("", "-wal", "-shm"):
+                        try:
+                            Path(str(p) + suffix).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    _refresh_list()
+
+                del_b.bind(on_left_release=_do_del)
+                card.add_widget(del_b)
+                save_list.add_widget(card)
+
+        def _on_create(*_a):
+            st = self.create_and_attach_save_state(title=new_name_inp.text.strip())
+            if st is not None:
+                st.flush_sync()
+                _refresh_list()
+
+        def _on_detach(*_a):
+            self.detach_save_state()
+            _refresh_list()
+
+        def _on_import_path(*_a):
+            raw_p = imp_inp.text.strip()
+            if not raw_p:
+                return
+            p = Path(raw_p).expanduser()
+            if not p.exists():
+                status_lbl.text = f"File not found: {p}"
+                return
+            popup.dismiss()
+            self.load_save_state(p)
+
+        create_btn.bind(on_left_release=_on_create)
+        detach_btn.bind(on_left_release=_on_detach)
+        imp_btn.bind(on_left_release=_on_import_path)
+        close_btn.bind(on_left_release=lambda *_a: popup.dismiss())
+        _refresh_list()
+        popup.open()
+
     def run_pattern_search(self) -> None:
-        """Synchronous pattern search (used by unit tests & direct programmatic callers)."""
+        """Synchronous pattern search (used by unit tests, Save State restore & direct callers)."""
         bw = self.board_widget
         if bw is None:
             return
@@ -2252,14 +2967,27 @@ class DeepJosekiScreen(Screen):
             bw.exit_preview()
 
         rf = self.current_rank_filter()
-        spans, stats = self.datasets.search_pattern(
-            mask_bb=bw.mask_bb,
-            user_black_bb=bw.user_black_bb,
-            user_white_bb=bw.user_white_bb,
-            rank_filter=rf,
-            include_color_swap=True,
-            exclude_handicap=not bool(self.allow_handicap),
-        )
+        excl_hc = not bool(self.allow_handicap)
+        store = self.active_save_store
+        missing_note = ""
+        if store is not None and store.pattern.matches(bw.user_black_bb, bw.user_white_bb, bw.mask_bb):
+            spans, stats, rep = store.resolve_and_fill_pattern_matches(
+                datasets=self.datasets,
+                rank_filter=rf,
+                include_color_swap=True,
+                exclude_handicap=excl_hc,
+            )
+            if rep.missing_saved_games > 0:
+                missing_note = f" [{rep.missing_saved_games:,} saved games unavailable]"
+        else:
+            spans, stats = self.datasets.search_pattern(
+                mask_bb=bw.mask_bb,
+                user_black_bb=bw.user_black_bb,
+                user_white_bb=bw.user_white_bb,
+                rank_filter=rf,
+                include_color_swap=True,
+                exclude_handicap=excl_hc,
+            )
         self.current_matches = sort_pattern_spans(spans, self.current_sort_config(), mask_bb=bw.mask_bb)
         self._last_searched_sig = self._current_search_signature()
         self.selected_match_idx = -1
@@ -2267,8 +2995,9 @@ class DeepJosekiScreen(Screen):
         self.pattern_progress_frac = 1.0
         self.pattern_searching = False
         self.search_status_text = (
-            f"{stats.matched_spans:,} spans in {stats.matched_games:,} games ({stats.elapsed_sec:.2f}s)"
+            f"{stats.matched_spans:,} spans in {stats.matched_games:,} games ({stats.elapsed_sec:.2f}s){missing_note}"
         )
+        self._sync_save_ui_settings()
 
     def run_pattern_search_async(self, then_init_tree: bool = False) -> None:
         """Non-blocking background pattern search so 75k+ games never freeze Kivy's UI thread."""
@@ -2297,6 +3026,8 @@ class DeepJosekiScreen(Screen):
         excl_hc = not bool(self.allow_handicap)
         sort_cfg = self.current_sort_config()
         target_sig = self._current_search_signature()
+        store = self.active_save_store
+        use_store = store if (store is not None and store.pattern.matches(u_b, u_w, mask_bb)) else None
 
         self.pattern_searching = True
         self.pattern_progress_frac = 0.04
@@ -2319,15 +3050,27 @@ class DeepJosekiScreen(Screen):
             return True
 
         def _worker() -> None:
-            spans, stats = self.datasets.search_pattern(
-                mask_bb=mask_bb,
-                user_black_bb=u_b,
-                user_white_bb=u_w,
-                rank_filter=rf,
-                include_color_swap=True,
-                exclude_handicap=excl_hc,
-                progress_cb=_prog,
-            )
+            missing_note = ""
+            if use_store is not None:
+                spans, stats, rep = use_store.resolve_and_fill_pattern_matches(
+                    datasets=self.datasets,
+                    rank_filter=rf,
+                    include_color_swap=True,
+                    exclude_handicap=excl_hc,
+                    progress_cb=_prog,
+                )
+                if rep.missing_saved_games > 0:
+                    missing_note = f" [{rep.missing_saved_games:,} saved games unavailable]"
+            else:
+                spans, stats = self.datasets.search_pattern(
+                    mask_bb=mask_bb,
+                    user_black_bb=u_b,
+                    user_white_bb=u_w,
+                    rank_filter=rf,
+                    include_color_swap=True,
+                    exclude_handicap=excl_hc,
+                    progress_cb=_prog,
+                )
             if gen != self._search_gen:
                 return
             Clock.schedule_once(lambda _dt: setattr(self, "pattern_progress_frac", 0.88), 0)
@@ -2345,8 +3088,10 @@ class DeepJosekiScreen(Screen):
                 self.pattern_progress_frac = 1.0
                 self.pattern_searching = False
                 self.search_status_text = (
-                    f"{stats.matched_spans:,} spans in {stats.matched_games:,} games ({stats.elapsed_sec:.2f}s)"
+                    f"{stats.matched_spans:,} spans in {stats.matched_games:,} games "
+                    f"({stats.elapsed_sec:.2f}s){missing_note}"
                 )
+                self._sync_save_ui_settings()
                 if then_init_tree or self.active_stage_tab == "tree":
                     self.init_explorer_session(force=True)
 
@@ -2414,7 +3159,13 @@ class DeepJosekiScreen(Screen):
         self.init_explorer_session(force=False, preserve_line=True)
         return self.explorer_session is not None
 
-    def init_explorer_session(self, force: bool = False, preserve_line: bool = False) -> None:
+    def init_explorer_session(
+        self,
+        force: bool = False,
+        preserve_line: bool = False,
+        explicit_seq: Optional[Tuple] = None,
+        explicit_cursor: Optional[int] = None,
+    ) -> None:
         bw = self.board_widget
         if bw is None or bw.mask_bb == 0:
             self.tree_status_text = i18n._("deepjoseki:err:empty_region")
@@ -2433,9 +3184,12 @@ class DeepJosekiScreen(Screen):
             self._sync_explorer_board_display()
             return
 
-        prior_seq = ()
+        prior_seq: Tuple = ()
         prior_cursor: Optional[int] = None
-        if preserve_line:
+        if explicit_seq is not None:
+            prior_seq = explicit_seq
+            prior_cursor = explicit_cursor
+        elif preserve_line:
             if self.explorer_session is not None:
                 prior_seq = tuple(self.explorer_session.full_seq)
                 prior_cursor = self.explorer_session.cursor
@@ -2451,6 +3205,7 @@ class DeepJosekiScreen(Screen):
         cand_vis = max(4, min(fast_vis, max(6, vis // 4)))
         seed_vis = max(3, min(8, fast_vis // 3))
         max_g = self._parse_int(self.inp_explorer_max_games, 25, 1)
+        bfs_d = self._parse_int(self.inp_bfs_depth, 1, 0)
         engine = getattr(self.katrain, "engine", None) if self.katrain else None
 
         def _on_snap(snap: ExplorerSnapshot) -> None:
@@ -2466,6 +3221,8 @@ class DeepJosekiScreen(Screen):
                 cand_eval_visits=cand_vis,
                 child_seed_min_visits=seed_vis,
                 uncertainty_margin=0.85,
+                enable_depth1_prefetch=(bfs_d > 0),
+                bfs_depth=bfs_d,
                 max_games=max_g,
                 max_scan_games=max(400, max_g * 12),
                 min_outside_games=min_out_g,
@@ -2481,6 +3238,7 @@ class DeepJosekiScreen(Screen):
         self.explorer_session = sess
         self.explorer_first_player = sess.first_player
         self._apply_explorer_snapshot(sess.snapshot())
+        self._sync_save_ui_settings()
 
     def set_explorer_first_player(self, player: str) -> None:
         self.explorer_first_player = player
@@ -2488,21 +3246,31 @@ class DeepJosekiScreen(Screen):
             self.explorer_session.set_first_player(player)
         else:
             self.init_explorer_session(force=True)
+        self._sync_save_ui_settings()
 
     def apply_explorer_max_loss(self) -> None:
         max_loss = self._parse_float(self.inp_explorer_max_loss, 2.0, 0.0)
         if self.explorer_session is not None:
             self.explorer_session.set_max_points_lost(max_loss)
+        self._sync_save_ui_settings()
 
     def apply_explorer_min_outside(self) -> None:
         min_out = self._parse_int(self.inp_min_outside_games, 5, 1)
         if self.explorer_session is not None:
             self.explorer_session.set_min_outside_games(min_out)
+        self._sync_save_ui_settings()
 
     def apply_explorer_max_games(self) -> None:
         max_g = self._parse_int(self.inp_explorer_max_games, 25, 1)
         if self.explorer_session is not None:
             self.explorer_session.set_max_games(max_g)
+        self._sync_save_ui_settings()
+
+    def apply_explorer_bfs_depth(self) -> None:
+        bfs_d = self._parse_int(self.inp_bfs_depth, 1, 0)
+        if self.explorer_session is not None:
+            self.explorer_session.set_bfs_depth(bfs_d)
+        self._sync_save_ui_settings()
 
     def apply_explorer_hover_len(self) -> None:
         hlen = self._parse_int(self.inp_hover_pv_len, 10, 1)
@@ -2512,6 +3280,7 @@ class DeepJosekiScreen(Screen):
             if self.board_widget._hover_coord is not None:
                 self._on_explorer_hover_coord(self.board_widget._hover_coord)
             self.board_widget._redraw_trigger()
+        self._sync_save_ui_settings()
 
     def _on_explorer_hover_coord(self, coord) -> None:
         if coord is None or self.active_stage_tab != "tree" or self.explorer_pre_offset < 0:
@@ -2615,9 +3384,15 @@ class DeepJosekiScreen(Screen):
             f"Matching Games (<= {snap.max_line_points_lost:.1f}pt loss): {len(self.explorer_matched_games)}"
         )
 
-        # Keep the same unique game selected if it still passes, otherwise start at Game #0!
+        # Keep preferred saved game_id or previous unique game selected if it still passes, otherwise Game #0!
         new_idx = 0
-        if prev_guid is not None:
+        if self._preferred_selected_game_id:
+            for idx, mg in enumerate(self.explorer_matched_games):
+                if mg.game.stable_id == self._preferred_selected_game_id:
+                    new_idx = idx
+                    self._preferred_selected_game_id = None
+                    break
+        elif prev_guid is not None:
             for idx, mg in enumerate(self.explorer_matched_games):
                 if mg.game.uid == prev_guid:
                     new_idx = idx
@@ -2639,6 +3414,7 @@ class DeepJosekiScreen(Screen):
         self._refresh_tree_games_rv()
         if self.active_stage_tab == "tree":
             self._sync_explorer_board_display()
+        self._sync_save_ui_settings()
 
     def _refresh_tree_games_rv(self) -> None:
         if self.tree_games_rv is None:
@@ -2672,6 +3448,7 @@ class DeepJosekiScreen(Screen):
         self.selected_tree_game_idx = idx
         self._refresh_tree_games_rv()
         self._sync_explorer_board_display()
+        self._sync_save_ui_settings()
 
     def step_explorer_game_turn(self, delta: int) -> None:
         if not (0 <= self.selected_tree_game_idx < len(self.explorer_matched_games)):

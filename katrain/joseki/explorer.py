@@ -103,6 +103,7 @@ class ExplorerParams:
     use_minimax_path_loss: bool = True
     require_root_on_line: bool = True
     enable_depth1_prefetch: bool = True
+    bfs_depth: int = 1
     enable_background_stabilize: bool = True
     max_games: int = 25
     max_scan_games: int = 400
@@ -223,23 +224,37 @@ class NodeEvalCacheEntry:
 class JosekiEvalCache:
     """Persistent thread-safe cache of KataGo evaluations keyed by `(BoardKey, SeqKey)`."""
 
-    def __init__(self, max_entries: int = 50000) -> None:
+    def __init__(
+        self,
+        max_entries: int = 250000,
+        on_put: Optional[Callable[[Tuple[BoardKey, SeqKey], Optional[NodeEvalCacheEntry]], None]] = None,
+        on_pv: Optional[Callable[[Tuple[BoardKey, SeqKey, Coord], Tuple[Coord, ...]], None]] = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._max_entries = max(1000, int(max_entries))
         self._data: Dict[Tuple[BoardKey, SeqKey], Optional[NodeEvalCacheEntry]] = {}
         self._extended_pvs: Dict[Tuple[BoardKey, SeqKey, Coord], Tuple[Coord, ...]] = {}
+        self.on_put = on_put
+        self.on_pv = on_pv
 
     def get_extended_pv(self, key: Tuple[BoardKey, SeqKey, Coord]) -> Tuple[Coord, ...]:
         with self._lock:
             return self._extended_pvs.get(key, ())
 
     def put_extended_pv(self, key: Tuple[BoardKey, SeqKey, Coord], pv: Tuple[Coord, ...]) -> None:
+        cb = None
         with self._lock:
             prev = self._extended_pvs.get(key, ())
             if len(pv) > len(prev):
                 if len(self._extended_pvs) >= self._max_entries:
                     self._extended_pvs.clear()
                 self._extended_pvs[key] = pv
+                cb = self.on_pv
+        if cb is not None:
+            try:
+                cb(key, pv)
+            except Exception:
+                pass
 
     def __len__(self) -> int:
         with self._lock:
@@ -256,15 +271,52 @@ class JosekiEvalCache:
             return True, self._data[key]
 
     def put(self, key: Tuple[BoardKey, SeqKey], value: Optional[NodeEvalCacheEntry], overwrite: bool = True) -> None:
+        cb = None
         with self._lock:
             if not overwrite and key in self._data:
                 return
             if key not in self._data and len(self._data) >= self._max_entries:
-                # Evict oldest 10% FIFO
+                # Evict oldest 10% FIFO (preferring non-root leaf nodes first)
                 drop_n = max(1, self._max_entries // 10)
-                for old_k in list(self._data.keys())[:drop_n]:
-                    self._data.pop(old_k, None)
+                removed = 0
+                for old_k in list(self._data.keys()):
+                    if old_k[1]:
+                        self._data.pop(old_k, None)
+                        removed += 1
+                        if removed >= drop_n:
+                            break
+                if removed < drop_n:
+                    for old_k in list(self._data.keys())[: drop_n - removed]:
+                        self._data.pop(old_k, None)
             self._data[key] = value
+            cb = self.on_put
+        if cb is not None:
+            try:
+                cb(key, value)
+            except Exception:
+                pass
+
+    def import_bulk(
+        self,
+        nodes: Dict[Tuple[BoardKey, SeqKey], Optional[NodeEvalCacheEntry]],
+        extended_pvs: Optional[Dict[Tuple[BoardKey, SeqKey, Coord], Tuple[Coord, ...]]] = None,
+    ) -> None:
+        """Bulk-populate cache from a Save State without firing dirty-write callbacks."""
+        with self._lock:
+            self._data.update(nodes)
+            if extended_pvs:
+                for k, pv in extended_pvs.items():
+                    if len(pv) > len(self._extended_pvs.get(k, ())):
+                        self._extended_pvs[k] = pv
+
+    def export_snapshot(
+        self,
+    ) -> Tuple[
+        Dict[Tuple[BoardKey, SeqKey], Optional[NodeEvalCacheEntry]],
+        Dict[Tuple[BoardKey, SeqKey, Coord], Tuple[Coord, ...]],
+    ]:
+        with self._lock:
+            return dict(self._data), dict(self._extended_pvs)
 
     def clear(self) -> None:
         with self._lock:
@@ -341,6 +393,8 @@ class ExplorerSnapshot:
     progress_frac: float
     status_text: str
     total_pool_games: int = 0
+    bfs_depth: int = 1
+    bfs_active_layer: int = 0
 
     @property
     def active_seq(self) -> List[SeqStep]:
@@ -661,6 +715,7 @@ class JosekiExplorerSession:
         self._completed_jobs: Deque[Tuple[str, _EvalJob, Optional[Dict[str, Any]], bool]] = deque()
         self._queries_done = 0
         self._queries_total = 0
+        self._bfs_active_layer = 0
 
         self._rebuild_pool_order_unlocked()
 
@@ -913,6 +968,27 @@ class JosekiExplorerSession:
         val = max(1, int(min_games))
         with self._cond:
             self.params.min_outside_games = val
+        self._schedule_evaluations_for_current_state()
+
+    def _effective_bfs_depth_unlocked(self) -> int:
+        if not self.params.enable_depth1_prefetch:
+            return 0
+        return max(0, int(self.params.bfs_depth))
+
+    def set_bfs_depth(self, depth: int) -> None:
+        """Set BFS precompute depth from the current line on screen (`0` = off, `1` = default, `2+` = deeper)."""
+        val = max(0, int(depth))
+        cancel_qids: List[str] = []
+        with self._cond:
+            self.params.bfs_depth = val
+            self.params.enable_depth1_prefetch = val > 0
+            if val == 0:
+                self._bfs_active_layer = 0
+                self._prefetch_jobs.clear()
+                cancel_qids = list(self._prefetch_in_flight.keys())
+                self._prefetch_in_flight.clear()
+        if cancel_qids:
+            self._cancel_qids(cancel_qids)
         self._schedule_evaluations_for_current_state()
 
     def set_max_games(self, max_games: int) -> None:
@@ -1349,6 +1425,15 @@ class JosekiExplorerSession:
             if len(scanned_guids) >= scan_cap * 2:
                 break
 
+            frontier_full = len(passed_guids_order) + len(pending_guids) >= target_games + overscan
+            if frontier_full and guid not in passed_by_guid and guid not in pending_guids:
+                if len(passed_guids_order) >= target_games:
+                    break
+                # Frontier is full of newly-added pending games, so do NOT enqueue more uncached games yet —
+                # keep scanning already-cached save-state entries so saved games display immediately!
+                if not self.eval_cache.contains((ctx.board_key, ())):
+                    continue
+
             scanned_guids.add(guid)
             st, ent, needed_step = self._classify_ctx_unlocked(ctx, seq_key, tol)
 
@@ -1366,11 +1451,9 @@ class JosekiExplorerSession:
             elif st == _GAME_PENDING and needed_step is not None:
                 if guid in passed_by_guid or guid in pending_guids:
                     frontier_steps.append((ctx, needed_step))
-                elif len(passed_guids_order) + len(pending_guids) < target_games + overscan:
+                elif not frontier_full:
                     pending_guids.add(guid)
                     frontier_steps.append((ctx, needed_step))
-                else:
-                    break
 
         top_guids = passed_guids_order[:target_games]
         passed_games = [(guid, game_by_guid[guid], passed_by_guid[guid]) for guid in top_guids]
@@ -1504,15 +1587,21 @@ class JosekiExplorerSession:
         candidates.sort(key=lambda c: (-c.surviving_games, 0 if c.in_region else 1, c.move_gtp))
 
         busy = bool(self._pending_jobs or self._in_flight)
+        pf_busy = bool(self._prefetch_jobs or self._prefetch_in_flight)
+        eff_bfs = self._effective_bfs_depth_unlocked()
+        active_bfs_layer = self._bfs_active_layer if (not busy and pf_busy and eff_bfs > 0) else 0
         goal_games = min(target_games, max(1, total_pool_games))
         if not self._ordered_game_spans:
             progress = 0.0
             status = "No matching games found — adjust pattern or rank filter in Tab 1."
         elif not busy:
             progress = 1.0
+            bfs_tag = ""
+            if active_bfs_layer > 0 and eff_bfs > 1:
+                bfs_tag = f" | BFS d={active_bfs_layer}/{eff_bfs}..."
             status = (
                 f"Showing {len(matched_games)} games (from {total_pool_games:,} filtered) "
-                f"with line loss <= {tol:.1f}pt."
+                f"with line loss <= {tol:.1f}pt.{bfs_tag}"
             )
         else:
             pool_frac = min(
@@ -1542,6 +1631,8 @@ class JosekiExplorerSession:
             progress_frac=progress,
             status_text=status,
             total_pool_games=total_pool_games,
+            bfs_depth=eff_bfs,
+            bfs_active_layer=active_bfs_layer,
         )
 
     # --- Background KataGo Evaluation Scheduler ---
@@ -1583,8 +1674,9 @@ class JosekiExplorerSession:
 
                 self._queries_done = 0
                 self._queries_total = len(self._in_flight)
+                self._bfs_active_layer = 0
                 self._enqueue_needed_jobs_unlocked()
-                if not self._pending_jobs and not self._in_flight and self.params.enable_depth1_prefetch:
+                if not self._pending_jobs and not self._in_flight and self._effective_bfs_depth_unlocked() > 0:
                     self._enqueue_depth1_prefetch_unlocked()
                 snap = self._build_snapshot_unlocked()
                 self._cond.notify_all()
@@ -1690,29 +1782,66 @@ class JosekiExplorerSession:
         self._queries_total += added
         return added
 
+    def _viable_child_seqs_for_parent_unlocked(
+        self,
+        parent_seq: SeqKey,
+        tol: float,
+    ) -> List[SeqKey]:
+        """Return viable 1-step extensions of `parent_seq` ordered by `-surviving_games` from `eval_cache`."""
+        passed_p, _fp, _sp = self._scan_sorted_pool_unlocked(parent_seq, tol)
+        surv_p: List[Tuple[BaseGameContext, NodeEvalCacheEntry]] = [
+            (ctx, ent) for _guid, _g, entries in passed_p for (ctx, ent, _sc) in entries
+        ]
+        if not surv_p:
+            return []
+        nxt_p = self.first_player if not parent_seq else opposite_player(parent_seq[-1][0])
+        in_coords, out_coords = self._nominated_candidate_coords_unlocked(parent_seq, surv_p)
+        min_out = max(1, int(self.params.min_outside_games))
+        scored: List[Tuple[int, int, str, SeqKey]] = []
+        for is_in_reg, coord_list in ((True, in_coords), (False, out_coords)):
+            for coord in coord_list:
+                child_key: SeqKey = (*parent_seq, (nxt_p, coord))
+                passing_guids: Set[int] = set()
+                for ctx, _ent in surv_p:
+                    guid = ctx.span.game.uid
+                    if guid in passing_guids:
+                        continue
+                    has_c, cent = self.eval_cache.get((ctx.board_key, child_key))
+                    if has_c and cent is not None and cent.cumulative_loss <= tol:
+                        passing_guids.add(guid)
+                cnt = len(passing_guids)
+                if (is_in_reg and cnt > 0) or (not is_in_reg and cnt >= min_out):
+                    scored.append((-cnt, 0 if is_in_reg else 1, coord_to_gtp(coord), child_key))
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in scored]
+
     def _enqueue_depth1_prefetch_unlocked(self) -> int:
-        """Breadth-first speculative prefetch of Depth-1 moves in descending viability order (stopping at Depth 1).
+        """Breadth-first speculative precompute of layers `1 .. bfs_depth` rooted at `target_seq` on screen.
 
         Runs ONLY after the foreground loading bar completes (`not _pending_jobs and not _in_flight`):
-          - Wave 1 (Breadth-first across `c_1, c_2, ...` ordered by `-surviving_games`):
-            Expands full `eval_visits` root searches (and dynamic backfill games) for each promising move `c_i`.
-          - Wave 2 (Breadth-first across `c_1, c_2, ...`):
-            Evaluates immediate candidate reply counts `(c_i -> r_j)` so clicking `c_i` renders the entire
-            next layer instantaneously from `eval_cache`.
-          - Stops strictly at Depth 1 (`len(target_seq) + 1` and its candidate replies).
+          - If `bfs_depth <= 0` (or `enable_depth1_prefetch == False`), skips precompute completely.
+          - Wave 0 stabilizes displayed games & viable candidates on `target_seq` up to `eval_visits`.
+          - For each layer `d = 1 .. bfs_depth` (strictly finishing layer `d` before advancing to `d + 1`):
+              1. Wave A expands full root searches & dynamic backfill games for viable layer-`d` sequences
+                 in descending viability order (`-surviving_games`).
+              2. Wave B evaluates immediate candidate reply counts `(step_seq + r_j)` so clicking into
+                 any layer-`d` move renders its next layer instantaneously from `eval_cache`.
         """
-        if (self.engine is None and self.query_fn is None) or not self.params.enable_depth1_prefetch or self._paused:
+        eff_depth = self._effective_bfs_depth_unlocked()
+        if (self.engine is None and self.query_fn is None) or eff_depth <= 0 or self._paused:
+            self._bfs_active_layer = 0
             return 0
 
         epoch = self._context_epoch
         target_seq: SeqKey = tuple(self.full_seq[: self.cursor])
         tol = self.params.max_line_points_lost
         min_out = max(1, int(self.params.min_outside_games))
+        max_batch = 64
 
         snap_cur = self._build_snapshot_unlocked()
-        # Candidates are already sorted in descending order of viability (`-surviving_games`)!
         viable_cands = [c for c in snap_cur.candidates if c.surviving_games > 0]
         if not viable_cands:
+            self._bfs_active_layer = 0
             return 0
 
         queued_keys: Set[Tuple[BoardKey, SeqKey]] = (
@@ -1794,94 +1923,135 @@ class JosekiExplorerSession:
                         queued_keys.add(skey)
                         added += 1
 
-        passed_by_step1: List[Tuple[SeqKey, List[Tuple[BaseGameContext, NodeEvalCacheEntry]]]] = []
+        parent_layer_seqs: List[SeqKey] = [target_seq]
+        for layer_d in range(1, eff_depth + 1):
+            if layer_d == 1:
+                layer_step_seqs: List[SeqKey] = [(*target_seq, (c.player, c.coord)) for c in viable_cands]
+            else:
+                layer_step_seqs = []
+                for p_seq in parent_layer_seqs:
+                    layer_step_seqs.extend(self._viable_child_seqs_for_parent_unlocked(p_seq, tol))
 
-        # Wave 1 (Breadth-First): Full root expansion & backfill for `c_1`, then `c_2`, then `c_3`, ...
-        for cand in viable_cands:
-            step1_seq: SeqKey = (*target_seq, (cand.player, cand.coord))
-            passed_1, frontier_1, _sc1 = self._scan_sorted_pool_unlocked(step1_seq, tol)
-            surv_1: List[Tuple[BaseGameContext, NodeEvalCacheEntry]] = []
-            for _guid, _g, entries_1 in passed_1:
-                for ctx, ent, _tsc in entries_1:
-                    if ent.has_root_moves:
-                        surv_1.append((ctx, ent))
-            passed_by_step1.append((step1_seq, surv_1))
+            if not layer_step_seqs:
+                self._bfs_active_layer = 0
+                break
 
-            for ctx, (miss_seq, p_score_b, p_cum_loss, last_p, is_confirm) in frontier_1:
-                bkey = (ctx.board_key, miss_seq)
-                if bkey in queued_keys:
-                    continue
-                self._prefetch_jobs.append(
-                    _EvalJob(
-                        epoch=epoch,
-                        board_key=ctx.board_key,
-                        base_b=ctx.board_b,
-                        base_w=ctx.board_w,
-                        initial_player=ctx.initial_player,
-                        komi=ctx.komi,
-                        rules=ctx.rules,
-                        seq_key=miss_seq,
-                        parent_score_black=p_score_b,
-                        parent_cum_loss=p_cum_loss,
-                        last_move_player=last_p,
-                        is_speculative_cand=False,
-                        is_prefetch=True,
-                        is_boundary_confirm=is_confirm,
-                    )
-                )
-                queued_keys.add(bkey)
-                added += 1
+            passed_by_step: List[Tuple[SeqKey, List[Tuple[BaseGameContext, NodeEvalCacheEntry]]]] = []
 
-        # Wave 2 (Breadth-First): Candidate reply counts `(step1_seq + r_j)` for `c_1`, then `c_2`, ... (Hard stop at Depth 1!)
-        for step1_seq, surv_1 in passed_by_step1:
-            if not surv_1:
-                continue
-            opp_p = opposite_player(step1_seq[-1][0])
-            in_1, out_1 = self._nominated_candidate_coords_unlocked(step1_seq, surv_1)
-            for is_in_reg, clist in ((True, in_1), (False, out_1)):
-                for r_coord in clist:
-                    reply_key: SeqKey = (*step1_seq, (opp_p, r_coord))
-                    if not is_in_reg:
-                        possible_guids: Set[int] = set()
-                        for ctx, _pent in surv_1:
-                            guid = ctx.span.game.uid
-                            if guid in possible_guids:
-                                continue
-                            has_c, cent = self.eval_cache.get((ctx.board_key, reply_key))
-                            if has_c:
-                                if cent is not None and cent.cumulative_loss <= tol:
-                                    possible_guids.add(guid)
-                            elif replay_seq_on_board(ctx.board_b, ctx.board_w, reply_key) is not None:
-                                possible_guids.add(guid)
-                        if len(possible_guids) < min_out:
-                            continue
+            # Wave A (Breadth-First across layer `d`): Full root expansion & backfill for each viable move
+            for step_seq in layer_step_seqs:
+                passed_s, frontier_s, _scs = self._scan_sorted_pool_unlocked(step_seq, tol)
+                surv_s: List[Tuple[BaseGameContext, NodeEvalCacheEntry]] = []
+                for _guid, _g, entries_s in passed_s:
+                    for ctx, ent, _tsc in entries_s:
+                        if ent.has_root_moves:
+                            surv_s.append((ctx, ent))
+                passed_by_step.append((step_seq, surv_s))
 
-                    for ctx, pent in surv_1:
-                        rkey = (ctx.board_key, reply_key)
-                        if rkey in queued_keys or self.eval_cache.contains(rkey):
-                            continue
-                        if replay_seq_on_board(ctx.board_b, ctx.board_w, reply_key) is None:
-                            self.eval_cache.put(rkey, None)
-                            continue
-                        self._prefetch_jobs.append(
-                            _EvalJob(
-                                epoch=epoch,
-                                board_key=ctx.board_key,
-                                base_b=ctx.board_b,
-                                base_w=ctx.board_w,
-                                initial_player=ctx.initial_player,
-                                komi=ctx.komi,
-                                rules=ctx.rules,
-                                seq_key=reply_key,
-                                parent_score_black=pent.score_lead_black,
-                                parent_cum_loss=pent.cumulative_loss,
-                                last_move_player=opp_p,
-                                is_speculative_cand=True,
-                                is_prefetch=True,
-                            )
+                for ctx, (miss_seq, p_score_b, p_cum_loss, last_p, is_confirm) in frontier_s:
+                    bkey = (ctx.board_key, miss_seq)
+                    if bkey in queued_keys:
+                        continue
+                    self._prefetch_jobs.append(
+                        _EvalJob(
+                            epoch=epoch,
+                            board_key=ctx.board_key,
+                            base_b=ctx.board_b,
+                            base_w=ctx.board_w,
+                            initial_player=ctx.initial_player,
+                            komi=ctx.komi,
+                            rules=ctx.rules,
+                            seq_key=miss_seq,
+                            parent_score_black=p_score_b,
+                            parent_cum_loss=p_cum_loss,
+                            last_move_player=last_p,
+                            is_speculative_cand=False,
+                            is_prefetch=True,
+                            is_boundary_confirm=is_confirm,
                         )
-                        queued_keys.add(rkey)
-                        added += 1
+                    )
+                    queued_keys.add(bkey)
+                    added += 1
+                    if added >= max_batch:
+                        break
+                if added >= max_batch:
+                    break
+
+            # Wave B (Breadth-First across layer `d`): Candidate reply counts `(step_seq + r_j)`
+            if added < max_batch:
+                for step_seq, surv_s in passed_by_step:
+                    if not surv_s:
+                        continue
+                    opp_p = opposite_player(step_seq[-1][0])
+                    in_s, out_s = self._nominated_candidate_coords_unlocked(step_seq, surv_s)
+                    for is_in_reg, clist in ((True, in_s), (False, out_s)):
+                        for r_coord in clist:
+                            reply_key: SeqKey = (*step_seq, (opp_p, r_coord))
+                            if not is_in_reg:
+                                possible_guids: Set[int] = set()
+                                for ctx, _pent in surv_s:
+                                    guid = ctx.span.game.uid
+                                    if guid in possible_guids:
+                                        continue
+                                    has_c, cent = self.eval_cache.get((ctx.board_key, reply_key))
+                                    if has_c:
+                                        if cent is not None and cent.cumulative_loss <= tol:
+                                            possible_guids.add(guid)
+                                    elif replay_seq_on_board(ctx.board_b, ctx.board_w, reply_key) is not None:
+                                        possible_guids.add(guid)
+                                if len(possible_guids) < min_out:
+                                    continue
+
+                            for ctx, pent in surv_s:
+                                rkey = (ctx.board_key, reply_key)
+                                if rkey in queued_keys or self.eval_cache.contains(rkey):
+                                    continue
+                                if replay_seq_on_board(ctx.board_b, ctx.board_w, reply_key) is None:
+                                    self.eval_cache.put(rkey, None)
+                                    continue
+                                self._prefetch_jobs.append(
+                                    _EvalJob(
+                                        epoch=epoch,
+                                        board_key=ctx.board_key,
+                                        base_b=ctx.board_b,
+                                        base_w=ctx.board_w,
+                                        initial_player=ctx.initial_player,
+                                        komi=ctx.komi,
+                                        rules=ctx.rules,
+                                        seq_key=reply_key,
+                                        parent_score_black=pent.score_lead_black,
+                                        parent_cum_loss=pent.cumulative_loss,
+                                        last_move_player=opp_p,
+                                        is_speculative_cand=True,
+                                        is_prefetch=True,
+                                    )
+                                )
+                                queued_keys.add(rkey)
+                                added += 1
+                                if added >= max_batch:
+                                    break
+                            if added >= max_batch:
+                                break
+                        if added >= max_batch:
+                            break
+                    if added >= max_batch:
+                        break
+
+            # Strict BFS gate: do NOT advance to `layer_d + 1` until `layer_d` has 0 queued & 0 in-flight jobs!
+            layer_inflight = any(
+                len(pjob.seq_key) - len(target_seq) <= layer_d + 1
+                for _ts, _gn, pjob in self._prefetch_in_flight.values()
+            )
+            if added > 0 or layer_inflight:
+                self._bfs_active_layer = layer_d
+                return added
+
+            parent_layer_seqs = [s for s, surv in passed_by_step if surv]
+            if not parent_layer_seqs:
+                self._bfs_active_layer = 0
+                break
+        else:
+            self._bfs_active_layer = 0
 
         return added
 
@@ -2156,19 +2326,23 @@ class JosekiExplorerSession:
 
                 all_fg_done = not self._pending_jobs and not self._in_flight and not to_dispatch
 
-                # 2. Once foreground loading bar is 100% complete, feed breadth-first Depth-1 prefetch jobs!
-                if all_fg_done and self.params.enable_depth1_prefetch:
+                # 2. Once foreground loading bar is 100% complete, feed breadth-first BFS prefetch jobs!
+                if all_fg_done and self._effective_bfs_depth_unlocked() > 0:
                     if not self._prefetch_jobs and had_completions:
                         self._enqueue_depth1_prefetch_unlocked()
                     max_pf_fly = max(1, max_fly - 2) if max_fly >= 4 else max_fly
                     while len(self._prefetch_in_flight) + len(to_dispatch) < max_pf_fly and self._prefetch_jobs:
                         to_dispatch.append(self._prefetch_jobs.popleft())
 
+                all_pf_done = not self._prefetch_jobs and not self._prefetch_in_flight and not to_dispatch
+                if all_fg_done and all_pf_done:
+                    self._bfs_active_layer = 0
+
                 if had_fg_completions and (all_fg_done or (now - last_emit >= 0.12)):
                     snap_to_emit = self._build_snapshot_unlocked()
                     last_emit = now
-                elif had_completions and all_fg_done and (now - last_emit >= 0.30):
-                    # Gently refresh candidate accuracies/PVs if Depth-1 root searches refined scores
+                elif had_completions and all_fg_done and (all_pf_done or (now - last_emit >= 0.30)):
+                    # Refresh candidate accuracies/PVs & BFS layer status as background waves complete
                     snap_to_emit = self._build_snapshot_unlocked()
                     last_emit = now
 

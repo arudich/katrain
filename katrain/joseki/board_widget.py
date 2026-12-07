@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 from katrain.joseki.symmetry import (
     BIT,
     BOARD_SIZE,
+    FULL_BOARD_MASK,
     GTP_COLS,
     QUADRANT_LABELS,
     Coord,
@@ -205,6 +206,27 @@ class JosekiBoardWidget(Widget):
             return
         self.region_ops.clear()
         self.mask_bb = 0
+        self._notify_changed()
+
+    def load_pattern_spec(
+        self,
+        user_black_bb: int,
+        user_white_bb: int,
+        region_ops: List[RegionOp],
+        mask_bb: int = 0,
+    ) -> None:
+        """Restore pattern stones and highlight region from a Save State."""
+        self.explorer_mode = False
+        self.preview_active = False
+        self.preview_data = None
+        self.variation_mode = False
+        self.variation_node = None
+        self._board.black = int(user_black_bb) & FULL_BOARD_MASK
+        self._board.white = int(user_white_bb) & FULL_BOARD_MASK
+        self.region_ops = list(region_ops)
+        computed_mask = build_region_bb(self.region_ops) if self.region_ops else 0
+        self.mask_bb = computed_mask if computed_mask != 0 else (int(mask_bb) & FULL_BOARD_MASK)
+        self._board_history = [(self._board.black, self._board.white, self.next_play_color)]
         self._notify_changed()
 
     # --- Match preview API ---

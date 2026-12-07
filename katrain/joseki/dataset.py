@@ -565,6 +565,12 @@ class IndexedGame:
     def has_bot_player(self) -> bool:
         return is_likely_bot_name(self.black_name) or is_likely_bot_name(self.white_name)
 
+    @property
+    def stable_id(self) -> str:
+        if self.source_key:
+            return self.source_key
+        return f"{Path(self.db_path).name}#{self.db_row_id}"
+
     def decode_moves(self) -> List[Tuple[str, Optional[Coord]]]:
         """Return list of length `num_turns` with `(player, (x, y) or None)` in Game Space."""
         arr = array("H")
@@ -972,6 +978,7 @@ class JosekiDatasetCollection:
     def __init__(self, datasets_dir: Optional[Path] = None) -> None:
         self.datasets_dir = datasets_dir or default_datasets_dir()
         self.games: List[IndexedGame] = []
+        self.games_by_id: Dict[str, IndexedGame] = {}
         self.loaded_db_paths: Set[str] = set()
         self._lock = threading.Lock()
         self.disabled_pack_ids: Set[str] = set()
@@ -1103,7 +1110,11 @@ class JosekiDatasetCollection:
 
     def _clear_unlocked(self) -> None:
         self.games.clear()
+        self.games_by_id.clear()
         self.loaded_db_paths.clear()
+
+    def get_game_by_id(self, game_id: str) -> Optional[IndexedGame]:
+        return self.games_by_id.get(game_id)
 
     def reload_all(self) -> int:
         with self._lock:
@@ -1163,33 +1174,33 @@ class JosekiDatasetCollection:
             for row in cur:
                 b_rank = None if row[4] == RANK_UNKNOWN_SENTINEL else row[4]
                 w_rank = None if row[5] == RANK_UNKNOWN_SENTINEL else row[5]
-                self.games.append(
-                    IndexedGame(
-                        uid=base_uid + added,
-                        db_path=resolved,
-                        db_row_id=row[0],
-                        source_key=row[1],
-                        black_name=row[2],
-                        white_name=row[3],
-                        black_rank=b_rank,
-                        white_rank=w_rank,
-                        black_rank_str=row[6],
-                        white_rank_str=row[7],
-                        komi=row[8],
-                        rules=row[9],
-                        result=row[10],
-                        date_str=row[11],
-                        event=row[12],
-                        handicap=row[13],
-                        num_turns=row[14],
-                        init_b=_bb_bytes_to_int(row[15]),
-                        init_w=_bb_bytes_to_int(row[16]),
-                        ever_b=_bb_bytes_to_int(row[17]),
-                        ever_w=_bb_bytes_to_int(row[18]),
-                        turn_diffs=row[19],
-                        moves_raw=row[20],
-                    )
+                g_obj = IndexedGame(
+                    uid=base_uid + added,
+                    db_path=resolved,
+                    db_row_id=row[0],
+                    source_key=row[1],
+                    black_name=row[2],
+                    white_name=row[3],
+                    black_rank=b_rank,
+                    white_rank=w_rank,
+                    black_rank_str=row[6],
+                    white_rank_str=row[7],
+                    komi=row[8],
+                    rules=row[9],
+                    result=row[10],
+                    date_str=row[11],
+                    event=row[12],
+                    handicap=row[13],
+                    num_turns=row[14],
+                    init_b=_bb_bytes_to_int(row[15]),
+                    init_w=_bb_bytes_to_int(row[16]),
+                    ever_b=_bb_bytes_to_int(row[17]),
+                    ever_w=_bb_bytes_to_int(row[18]),
+                    turn_diffs=row[19],
+                    moves_raw=row[20],
                 )
+                self.games.append(g_obj)
+                self.games_by_id[g_obj.stable_id] = g_obj
                 added += 1
             self.loaded_db_paths.add(resolved)
             return added
@@ -1236,13 +1247,15 @@ class JosekiDatasetCollection:
         exclude_handicap: bool = True,
         max_results: int = 25000,
         progress_cb: Optional[Callable[[float], bool]] = None,
+        games_subset: Optional[Sequence[IndexedGame]] = None,
+        scanned_ids_out: Optional[List[str]] = None,
     ) -> Tuple[List[MatchSpan], SearchStats]:
         """Find all games and maximal turn spans `[t_start, t_end]` matching `(mask_bb, user_black_bb, user_white_bb)`."""
         t0 = time.perf_counter()
-        games_snap = list(self.games)
+        games_snap = list(games_subset) if games_subset is not None else list(self.games)
         n_total = len(games_snap)
         if mask_bb == 0 or n_total == 0:
-            return [], SearchStats(n_total, 0, 0, 0, 0, 0, 0.0)
+            return [], SearchStats(len(self.games), 0, 0, 0, 0, 0, 0.0)
 
         rf = rank_filter or RankFilter()
         queries: Sequence[CompiledSymmetryQuery] = compile_pattern_queries(
@@ -1271,6 +1284,8 @@ class JosekiDatasetCollection:
             if not rf.matches(game.black_rank, game.white_rank):
                 continue
             rank_eligible += 1
+            if scanned_ids_out is not None:
+                scanned_ids_out.append(game.stable_id)
 
             # Fast bitboard superset pre-filter: eliminate games that never placed stones at q_black / q_white
             eb, ew = game.ever_b, game.ever_w

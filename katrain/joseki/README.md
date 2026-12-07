@@ -39,11 +39,17 @@
   - **Bottom number & ring color:** Exact points lost (`0.0`, `-0.4`, ...) and viability in the **currently displayed game** (`Green` $\le 0.5\text{pt}$, `Lime` $\le 1.25\text{pt}$, `Amber` $\le \text{MaxLoss}$, `Red` $> \text{MaxLoss}$ in this game).
   - **Hover preview:** Hovering over any viable candidate previews KataGo's numbered continuation (`Hover:` default `10` moves, including extensions/tenukis outside the box) for the displayed game.
   - **Outside-box follow-ups (`Out>= 5`):** Follow-up moves that leave your initial highlight box are automatically included whenever they work in at least `Out>=` unique games.
+  - **Configurable `BFS:` Precompute Depth (default `1`):** Once the foreground loading bar completes, Breadth-First Search precomputes viable continuations rooted at the line currently on screen (`0` skips precompute; `1` precomputes immediate next moves & replies; `2+` runs deeper layer-by-layer BFS in the background and streams results into your Save State).
 - **Keyboard Navigation:**
   - **`Up` / `Down`:** Step through matching human games (with dynamic backfill from the full sorted pool as variations narrow).
   - **`Left`:** Unplace joseki stones; once at the start of the joseki, keep pressing `Left` to step backward through the human game moves *leading up to* the joseki.
   - **`Right`:** Step forward to the joseki start, re-place unplaced joseki stones, or cycle through multiple valid turns within the same game.
 - **Handoff to Analysis Mode:** Click **`Analysis`** (or **`Open in Analysis`**) at any time to send the exact displayed game & joseki variation into KaTrain's main Analysis panel (`Play` preserves your active Play game untouched).
+
+### Continuous Save States (`Saves...` / `~/.katrain/joseki_saves/*.jstate`)
+- When you define a filter pattern and click **`Find Matches`** or **`2. Joseki Tree`** (or click **`Saves...`** on the `Sort By` bar), you can attach a **Save State** anchored to that pattern.
+- Everything computed under that filter pattern—across all `Sort By` orders, rank tweaks, `MaxLoss<=` / `Out>=` changes, `1st: White/Black`, and deeper `BFS:` runs—is **batched and saved continuously** in a compact SQLite WAL `.jstate` file without slowing down KataGo or the UI.
+- Loading a Save State trusts saved game IDs implicitly first (gracefully skipping unavailable dataset packs, and scanning only newly-downloaded games to fill in behind existing results).
 
 ### Composable `Sort By >` Controls
 Expand **`Sort By >`** to combine normalized probability-bell weights across:
