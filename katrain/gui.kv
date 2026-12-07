@@ -13,6 +13,7 @@
 #:import Theme katrain.gui.theme.Theme
 #:import BLACK katrain.gui.theme.BLACK
 #:import LIGHTER_GREY katrain.gui.theme.LIGHTER_GREY
+#:import NoTransition kivy.uix.screenmanager.NoTransition
 
 
 #:set CP_SPACING Theme.CP_SPACING
@@ -991,7 +992,7 @@
     player_setup: player_setup
     background_color: Theme.BOX_BACKGROUND_COLOR
     orientation: 'vertical'
-    item_height: self.height/20
+    item_height: self.height/21
     MenuLabel:
         text: i18n._('menu:playersetup')
     PlayerSetupBlock:
@@ -1025,6 +1026,10 @@
             icon: 'Load-Game.png'
             shortcut: 'Ctrl-L'
             on_action: root.katrain("analyze-sgf-popup")
+        MainMenuItem:
+            text: i18n._('menu:deepjoseki')
+            icon: 'local.png'
+            on_action: root.katrain.open_deep_joseki_view()
         MainMenuItem:
             text: i18n._('menu:clocksettings')
             icon: 'Time-Settings.png'
@@ -1110,17 +1115,24 @@
     active_background_color: Theme.PLAY_ANALYZE_TAB_COLOR
     ripple_color: Theme.BACKGROUND_COLOR
     text_color: self.inactive_background_color if self.state=='down' else self.active_background_color
-    size_hint: 0.5,1
-    _font_size: self.height * 0.5
+    size_hint: 1/3,1
+    _font_size: self.height * 0.44
     group: 'play_analyze'
     allow_no_selection: False
+
+<JosekiSwitchButton@SizedButton>:
+    background_color: Theme.BOX_BACKGROUND_COLOR
+    ripple_color: Theme.BACKGROUND_COLOR
+    text_color: Theme.PLAY_ANALYZE_TAB_COLOR
+    size_hint: 1/3,1
+    _font_size: self.height * 0.44
 
 <PlayAnalyzeSelect>:
     katrain: app.gui
     play: play
     analyze: analyze
     OutlineBox:
-        size_hint: 0.7,0.7
+        size_hint: 0.88,0.7
         pos_hint: {'center_x':0.5,'center_y':0.45}
         PlayAnalyzeButton:
             text: i18n._('btn:Play')
@@ -1131,6 +1143,9 @@
             text: i18n._('btn:Analysis')
             id: analyze
             on_state: if self.state=='down': root.select_mode(MODE_ANALYZE)
+        JosekiSwitchButton:
+            text: i18n._('btn:Joseki')
+            on_left_release: root.katrain.open_deep_joseki_view()
 
 
 
@@ -1142,8 +1157,12 @@
     analysis_controls: analysis_controls
     nav_drawer: nav_drawer
     nav_drawer_contents: nav_drawer_contents
+    screen_manager: screen_manager
+    deep_joseki_screen: deep_joseki_screen
     NavigationLayout:
         ScreenManager:
+            id: screen_manager
+            transition: NoTransition()
             Screen:
                 name: 'gui'
                 BGBoxLayout:
@@ -1173,6 +1192,10 @@
                             height: analysis_controls.height
                         ControlsPanel:
                             id: controls
+            DeepJosekiScreen:
+                id: deep_joseki_screen
+                name: 'deep_joseki'
+                katrain: root
         NavigationDrawer:
             id: nav_drawer
             state: "close"

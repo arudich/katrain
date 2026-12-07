@@ -1025,3 +1025,161 @@ msgstr "바둑판에 수순 표시 ('m' 키로 전환)"
 
 msgid "general:anim_pv_moves"
 msgstr "수순 애니메이션에서 표시할 수순 수 (0이면 애니메이션 안 함)"
+
+#. TODO
+msgid "deepjoseki:tool:box_add"
+msgstr "Box +"
+
+#. TODO
+msgid "deepjoseki:btn:span_start"
+msgstr "Span Start"
+
+#. TODO
+msgid "deepjoseki:err:no_games"
+msgstr "No dataset loaded yet — download or import human games above."
+
+#. TODO
+msgid "deepjoseki:btn:clear_region"
+msgstr "Clear Box"
+
+#. TODO
+msgid "deepjoseki:btn:download_packs"
+msgstr "Dataset Packs..."
+
+#. TODO
+msgid "btn:Joseki"
+msgstr "Joseki"
+
+#. TODO
+msgid "deepjoseki:tree_controls_title"
+msgstr "Joseki Line Explorer"
+
+#. TODO
+msgid "deepjoseki:err:empty_region"
+msgstr "Draw at least one highlight rectangle (Box + or Shift-drag) first."
+
+#. TODO
+msgid "deepjoseki:btn:clear_stones"
+msgstr "Clear Stones"
+
+#. TODO
+msgid "deepjoseki:tool:box_sub"
+msgstr "Box -"
+
+#. TODO
+msgid "deepjoseki:btn:undo_box"
+msgstr "Undo Box"
+
+#. TODO
+msgid "deepjoseki:btn:open_in_analysis"
+msgstr "Open in Analysis"
+
+#. TODO
+msgid "deepjoseki:btn:import_sgfs"
+msgstr "Import SGFs..."
+
+#. TODO
+msgid "deepjoseki:include_unranked"
+msgstr "Include Unranked"
+
+#. TODO
+msgid "deepjoseki:search_ready_hint"
+msgstr "Highlight a region and click Find Matches."
+
+#. TODO
+msgid "deepjoseki:board_workspace_hint"
+msgstr ""
+"Tip: Play or place stones, then drag one or more Box+ / Box- rectangles (or "
+"Shift-drag) to highlight your region."
+
+#. TODO
+msgid "menu:deepjoseki"
+msgstr "Deep Joseki Teacher"
+
+#. TODO
+msgid "deepjoseki:tab:joseki_tree"
+msgstr "2. Joseki Tree"
+
+#. TODO
+msgid "deepjoseki:no_datasets_loaded"
+msgstr ""
+"No games loaded yet. Click 'Download Packs...' or 'Import SGFs...' to index "
+"human games."
+
+#. TODO
+msgid "deepjoseki:tree_ready_hint"
+msgstr ""
+"Click candidate stones on the board to explore variations across matching "
+"games."
+
+#. TODO
+msgid "deepjoseki:btn:redo_stone"
+msgstr "Redo"
+
+#. TODO
+msgid "deepjoseki:tool:black"
+msgstr "Black"
+
+#. TODO
+msgid "deepjoseki:filter_title"
+msgstr "Skill Filter & Symmetry Search"
+
+#. TODO
+msgid "deepjoseki:min_rank"
+msgstr "Min:"
+
+#. TODO
+msgid "deepjoseki:tool:white"
+msgstr "White"
+
+#. TODO
+msgid "deepjoseki:back"
+msgstr "Back to Game"
+
+#. TODO
+msgid "deepjoseki:max_rank"
+msgstr "Max:"
+
+#. TODO
+msgid "deepjoseki:btn:undo_stone"
+msgstr "Undo"
+
+#. TODO
+msgid "deepjoseki:preset:all"
+msgstr "All"
+
+#. TODO
+msgid "deepjoseki:dataset_title"
+msgstr "Human Game Dataset"
+
+#. TODO
+msgid "deepjoseki:matches_title"
+msgstr "Matched Games & Turn Spans"
+
+#. TODO
+msgid "deepjoseki:tool:erase"
+msgstr "Erase"
+
+#. TODO
+msgid "deepjoseki:allow_handicap"
+msgstr "Allow Handicap"
+
+#. TODO
+msgid "deepjoseki:btn:span_end"
+msgstr "Span End"
+
+#. TODO
+msgid "deepjoseki:both_players_in_rank"
+msgstr "Both Players"
+
+#. TODO
+msgid "deepjoseki:btn:search_matches"
+msgstr "Find Matches"
+
+#. TODO
+msgid "deepjoseki:btn:edit_pattern"
+msgstr "Edit Pattern"
+
+#. TODO
+msgid "deepjoseki:tab:pattern_search"
+msgstr "1. Pattern & Filter"

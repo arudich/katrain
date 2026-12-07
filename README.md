@@ -12,6 +12,7 @@ KaTrain is a tool for analyzing games and playing go with AI feedback from KataG
 * Play against AI and get immediate feedback on mistakes with option to retry.
 * Play against a wide range of weakened versions of AI with various styles.
 * Automatically generate focused SGF reviews which show your biggest mistakes.
+* **Deep Joseki Teacher (New in this fork):** Study corner and side josekis grounded in tens of thousands of real human $19 \times 19$ games (DDK, SDK, Dan, and Pro) with live KataGo line-loss filtering, whole-board context, and smooth-bubble surrounding-thickness sorting — see [Deep Joseki Teacher Quickstart](katrain/joseki/README.md).
 
 ## Manual
 

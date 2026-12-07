@@ -71,7 +71,7 @@ from kivy.metrics import dp
 from kivy.properties import NumericProperty, ObjectProperty, StringProperty
 from kivy.resources import resource_add_path, resource_find
 from kivy.uix.popup import Popup
-from kivy.uix.screenmanager import Screen
+from kivy.uix.screenmanager import NoTransition, Screen
 from kivy.uix.widget import Widget
 from pysgf import Move, ParseError
 
@@ -120,6 +120,7 @@ from katrain.gui.popups import (
 from katrain.gui.sound import play_sound
 from katrain.gui.theme import Theme
 from katrain.gui.widgets.panels import PlayerSetupBlock
+from katrain.joseki import DeepJosekiScreen  # noqa: F401
 
 
 class KaTrainGui(Screen, KaTrainBase):
@@ -181,6 +182,39 @@ class KaTrainGui(Screen, KaTrainBase):
     @property
     def play_analyze_mode(self):
         return self.play_mode.mode
+
+    @property
+    def is_deep_joseki_active(self):
+        return bool(getattr(self, "screen_manager", None) and self.screen_manager.current == "deep_joseki")
+
+    def open_deep_joseki_view(self):
+        if self.contributing:
+            self.controls.set_status(i18n._("gui-locked").format(action="deep-joseki"), STATUS_INFO, check_level=False)
+            return
+        if self.controls:
+            self.controls.timer.paused = True
+        if self.pondering:
+            self.pondering = False
+            if self.engine:
+                self.engine.stop_pondering()
+        if getattr(self, "screen_manager", None):
+            self.screen_manager.transition = NoTransition()
+            self.screen_manager.current = "deep_joseki"
+
+    def close_deep_joseki_view(self, move_tree=None, target_node=None, target_mode=None):
+        if getattr(self, "screen_manager", None) and self.screen_manager.current != "gui":
+            self.screen_manager.transition = NoTransition()
+            self.screen_manager.current = "gui"
+        if move_tree is not None and self.game is not None:
+            self("load-joseki-state", move_tree, target_node, target_mode)
+        else:
+            if target_mode is not None and self.play_mode:
+                btn = self.play_mode.play if target_mode == MODE_PLAY else self.play_mode.analyze
+                if btn.state != "down":
+                    btn.trigger_action(duration=0)
+                else:
+                    self.play_mode.select_mode(target_mode)
+            self.update_state(redraw_board=True)
 
     def toggle_continuous_analysis(self, quiet=False):
         if self.contributing:
@@ -378,6 +412,8 @@ class KaTrainGui(Screen, KaTrainBase):
                 self.message_queue.put([self.game.game_id, message, args, kwargs])
 
     def _do_new_game(self, move_tree=None, analyze_fast=False, sgf_filename=None):
+        if self.is_deep_joseki_active:
+            Clock.schedule_once(lambda _dt: self.close_deep_joseki_view(), 0)
         self.pondering = False
         mode = self.play_analyze_mode
         if (move_tree is not None and mode == MODE_PLAY) or (move_tree is None and mode == MODE_ANALYZE):
@@ -401,6 +437,25 @@ class KaTrainGui(Screen, KaTrainBase):
             self.update_player(bw, player_type=player_info.player_type, player_subtype=player_info.player_subtype)
         self.controls.graph.initialize_from_game(self.game.root)
         self.update_state(redraw_board=True)
+
+    def _do_load_joseki_state(self, move_tree, target_node=None, target_mode=None):
+        desired_mode = target_mode or self.play_analyze_mode
+        self._do_new_game(move_tree=move_tree, analyze_fast=True, sgf_filename=None)
+        if target_node is not None:
+            self.game.set_current_node(target_node)
+            if self.engine:
+                target_node.analyze(self.engine)
+
+        def _apply_mode(_dt):
+            if self.play_mode:
+                btn = self.play_mode.play if desired_mode == MODE_PLAY else self.play_mode.analyze
+                if btn.state != "down":
+                    btn.trigger_action(duration=0)
+                else:
+                    self.play_mode.select_mode(desired_mode)
+            self.update_state(redraw_board=True)
+
+        Clock.schedule_once(_apply_mode, 0)
 
     def _do_katago_contribute(self):
         if self.contributing and not self.engine.server_error and self.engine.katago_process is not None:
@@ -682,6 +737,8 @@ class KaTrainGui(Screen, KaTrainBase):
         self.log("Imported game from clipboard.", OUTPUT_INFO)
 
     def on_touch_up(self, touch):
+        if self.is_deep_joseki_active:
+            return super().on_touch_up(touch)
         if touch.is_mouse_scrolling:
             touching_board = self.board_gui.collide_point(*touch.pos) or self.board_controls.collide_point(*touch.pos)
             touching_control_nonscroll = self.controls.collide_point(
@@ -766,6 +823,11 @@ class KaTrainGui(Screen, KaTrainBase):
                 return
             else:
                 return
+
+        if self.is_deep_joseki_active:
+            if getattr(self, "deep_joseki_screen", None) is not None:
+                self.deep_joseki_screen.on_key_down(keycode, modifiers)
+            return
 
         if self.contributing:
             if keycode[1] == Theme.KEY_STOP_CONTRIBUTING:
@@ -862,7 +924,7 @@ class KaTrainGui(Screen, KaTrainBase):
             return
         if keycode[1] == "alt":
             self.nav_drawer.set_state("toggle")
-        elif keycode[1] == "tab":
+        elif keycode[1] == "tab" and not self.is_deep_joseki_active:
             self.play_mode.switch_ui_mode()
 
 

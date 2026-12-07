@@ -28,6 +28,12 @@ msgstr "Save Game As..."
 msgid "menu:load"
 msgstr "Load Game"
 
+msgid "menu:deepjoseki"
+msgstr "Deep Joseki Teacher"
+
+msgid "btn:Joseki"
+msgstr "Joseki"
+
 msgid "menu:settings"
 msgstr "General & Engine Settings"
 
@@ -1129,3 +1135,117 @@ msgstr "Custom command"
 
 msgid "engine:backend:note"
 msgstr "The selected tab determines the engine used."
+
+msgid "deepjoseki:back"
+msgstr "Back to Game"
+
+msgid "deepjoseki:board_workspace_hint"
+msgstr ""
+"Tip: Play or place stones, then drag one or more Box+ / Box- rectangles (or "
+"Shift-drag) to highlight your region."
+
+msgid "deepjoseki:tool:black"
+msgstr "Black"
+
+msgid "deepjoseki:tool:white"
+msgstr "White"
+
+msgid "deepjoseki:tool:erase"
+msgstr "Erase"
+
+msgid "deepjoseki:tool:box_add"
+msgstr "Box +"
+
+msgid "deepjoseki:tool:box_sub"
+msgstr "Box -"
+
+msgid "deepjoseki:btn:undo_stone"
+msgstr "Undo"
+
+msgid "deepjoseki:btn:redo_stone"
+msgstr "Redo"
+
+msgid "deepjoseki:btn:clear_stones"
+msgstr "Clear Stones"
+
+msgid "deepjoseki:btn:undo_box"
+msgstr "Undo Box"
+
+msgid "deepjoseki:btn:clear_region"
+msgstr "Clear Box"
+
+msgid "deepjoseki:btn:open_in_analysis"
+msgstr "Open in Analysis"
+
+msgid "deepjoseki:btn:edit_pattern"
+msgstr "Edit Pattern"
+
+msgid "deepjoseki:btn:span_start"
+msgstr "Span Start"
+
+msgid "deepjoseki:btn:span_end"
+msgstr "Span End"
+
+msgid "deepjoseki:dataset_title"
+msgstr "Human Game Dataset"
+
+msgid "deepjoseki:no_datasets_loaded"
+msgstr ""
+"No games loaded yet. Click 'Download Packs...' or 'Import SGFs...' to index "
+"human games."
+
+msgid "deepjoseki:btn:download_packs"
+msgstr "Dataset Packs..."
+
+msgid "deepjoseki:btn:import_sgfs"
+msgstr "Import SGFs..."
+
+msgid "deepjoseki:filter_title"
+msgstr "Skill Filter & Symmetry Search"
+
+msgid "deepjoseki:preset:all"
+msgstr "All"
+
+msgid "deepjoseki:min_rank"
+msgstr "Min:"
+
+msgid "deepjoseki:max_rank"
+msgstr "Max:"
+
+msgid "deepjoseki:both_players_in_rank"
+msgstr "Both Players"
+
+msgid "deepjoseki:include_unranked"
+msgstr "Include Unranked"
+
+msgid "deepjoseki:allow_handicap"
+msgstr "Allow Handicap"
+
+msgid "deepjoseki:btn:search_matches"
+msgstr "Find Matches"
+
+msgid "deepjoseki:search_ready_hint"
+msgstr "Highlight a region and click Find Matches."
+
+msgid "deepjoseki:err:empty_region"
+msgstr "Draw at least one highlight rectangle (Box + or Shift-drag) first."
+
+msgid "deepjoseki:err:no_games"
+msgstr "No dataset loaded yet — download or import human games above."
+
+msgid "deepjoseki:matches_title"
+msgstr "Matched Games & Turn Spans"
+
+msgid "deepjoseki:tab:pattern_search"
+msgstr "1. Pattern & Filter"
+
+msgid "deepjoseki:tab:joseki_tree"
+msgstr "2. Joseki Tree"
+
+msgid "deepjoseki:tree_controls_title"
+msgstr "Joseki Line Explorer"
+
+msgid "deepjoseki:tree_ready_hint"
+msgstr ""
+"Click candidate stones on the board to explore variations across matching "
+"games."
