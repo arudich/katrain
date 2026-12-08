@@ -104,6 +104,7 @@ class ExplorerParams:
     require_root_on_line: bool = True
     enable_depth1_prefetch: bool = True
     bfs_depth: int = 1
+    bfs_local_only: bool = True  # precompute only moves inside the highlighted region
     enable_background_stabilize: bool = True
     max_games: int = 25
     max_scan_games: int = 400
@@ -395,6 +396,7 @@ class ExplorerSnapshot:
     total_pool_games: int = 0
     bfs_depth: int = 1
     bfs_active_layer: int = 0
+    bfs_progress_frac: float = 0.0
 
     @property
     def active_seq(self) -> List[SeqStep]:
@@ -716,6 +718,11 @@ class JosekiExplorerSession:
         self._queries_done = 0
         self._queries_total = 0
         self._bfs_active_layer = 0
+        self._bfs_frac = 0.0
+        self._bfs_layer = 0
+        self._bfs_layer_done = 0
+        self._bfs_layer_total = 0
+        self._bfs_layer_truncated = False
 
         self._rebuild_pool_order_unlocked()
 
@@ -1640,9 +1647,47 @@ class JosekiExplorerSession:
             total_pool_games=total_pool_games,
             bfs_depth=eff_bfs,
             bfs_active_layer=active_bfs_layer,
+            bfs_progress_frac=self._bfs_progress_unlocked(busy, pf_busy),
         )
 
     # --- Background KataGo Evaluation Scheduler ---
+
+    _BFS_MAX_BATCH = 64
+
+    def _reset_bfs_progress_unlocked(self) -> None:
+        self._bfs_frac = 0.0
+        self._bfs_layer = 0
+        self._bfs_layer_done = 0
+        self._bfs_layer_total = 0
+        self._bfs_layer_truncated = False
+
+    def _note_bfs_batch_unlocked(self, layer: int, added: int) -> None:
+        if layer != self._bfs_layer:
+            self._bfs_layer = layer
+            self._bfs_layer_done = 0
+            self._bfs_layer_total = 0
+        self._bfs_layer_total += added
+        self._bfs_layer_truncated = added >= self._BFS_MAX_BATCH
+
+    def _bfs_progress_unlocked(self, busy: bool, pf_busy: bool) -> float:
+        """Estimated fraction of the whole BFS precompute (`1 .. bfs_depth` layers) finished for the line on screen.
+
+        The tree is discovered while it is searched, so the total is not known up front: each layer is
+        worth `1 / bfs_depth` and the bar never moves backwards when a layer turns out larger than expected.
+        """
+        eff = self._effective_bfs_depth_unlocked()
+        if eff <= 0 or (self.engine is None and self.query_fn is None) or not self._ordered_game_spans:
+            return 0.0
+        if self._paused:
+            return self._bfs_frac
+        if not busy and not pf_busy:
+            return 1.0
+        if self._bfs_layer > 0:
+            denom = self._bfs_layer_total + (self._BFS_MAX_BATCH if self._bfs_layer_truncated else 0)
+            within = min(1.0, self._bfs_layer_done / max(1, denom))
+            frac = (min(self._bfs_layer, eff) - 1 + within) / eff
+            self._bfs_frac = max(self._bfs_frac, min(0.99, frac))
+        return min(0.99, self._bfs_frac)
 
     def _cancel_qids(self, qids: Sequence[str]) -> None:
         if not qids or self.engine is None:
@@ -1682,6 +1727,7 @@ class JosekiExplorerSession:
                 self._queries_done = 0
                 self._queries_total = len(self._in_flight)
                 self._bfs_active_layer = 0
+                self._reset_bfs_progress_unlocked()
                 self._enqueue_needed_jobs_unlocked()
                 if not self._pending_jobs and not self._in_flight and self._effective_bfs_depth_unlocked() > 0:
                     self._enqueue_depth1_prefetch_unlocked()
@@ -1793,6 +1839,7 @@ class JosekiExplorerSession:
         self,
         parent_seq: SeqKey,
         tol: float,
+        include_outside: bool = True,
     ) -> List[SeqKey]:
         """Return viable 1-step extensions of `parent_seq` ordered by `-surviving_games` from `eval_cache`."""
         passed_p, _fp, _sp = self._scan_sorted_pool_unlocked(parent_seq, tol)
@@ -1805,7 +1852,7 @@ class JosekiExplorerSession:
         in_coords, out_coords = self._nominated_candidate_coords_unlocked(parent_seq, surv_p)
         min_out = max(1, int(self.params.min_outside_games))
         scored: List[Tuple[int, int, str, SeqKey]] = []
-        for is_in_reg, coord_list in ((True, in_coords), (False, out_coords)):
+        for is_in_reg, coord_list in ((True, in_coords), (False, out_coords if include_outside else [])):
             for coord in coord_list:
                 child_key: SeqKey = (*parent_seq, (nxt_p, coord))
                 passing_guids: Set[int] = set()
@@ -1843,7 +1890,8 @@ class JosekiExplorerSession:
         target_seq: SeqKey = tuple(self.full_seq[: self.cursor])
         tol = self.params.max_line_points_lost
         min_out = max(1, int(self.params.min_outside_games))
-        max_batch = 64
+        max_batch = self._BFS_MAX_BATCH
+        local_only = bool(self.params.bfs_local_only)
 
         snap_cur = self._build_snapshot_unlocked()
         viable_cands = [c for c in snap_cur.candidates if c.surviving_games > 0]
@@ -1933,11 +1981,17 @@ class JosekiExplorerSession:
         parent_layer_seqs: List[SeqKey] = [target_seq]
         for layer_d in range(1, eff_depth + 1):
             if layer_d == 1:
-                layer_step_seqs: List[SeqKey] = [(*target_seq, (c.player, c.coord)) for c in viable_cands]
+                # Precompute stays local: tenuki candidates are still evaluated and shown for the position
+                # on screen (subject to `min_outside_games`), but BFS does not expand the lines behind them.
+                layer_step_seqs: List[SeqKey] = [
+                    (*target_seq, (c.player, c.coord)) for c in viable_cands if c.in_region or not local_only
+                ]
             else:
                 layer_step_seqs = []
                 for p_seq in parent_layer_seqs:
-                    layer_step_seqs.extend(self._viable_child_seqs_for_parent_unlocked(p_seq, tol))
+                    layer_step_seqs.extend(
+                        self._viable_child_seqs_for_parent_unlocked(p_seq, tol, include_outside=not local_only)
+                    )
 
             if not layer_step_seqs:
                 self._bfs_active_layer = 0
@@ -1991,7 +2045,7 @@ class JosekiExplorerSession:
                         continue
                     opp_p = opposite_player(step_seq[-1][0])
                     in_s, out_s = self._nominated_candidate_coords_unlocked(step_seq, surv_s)
-                    for is_in_reg, clist in ((True, in_s), (False, out_s)):
+                    for is_in_reg, clist in ((True, in_s), (False, [] if local_only else out_s)):
                         for r_coord in clist:
                             reply_key: SeqKey = (*step_seq, (opp_p, r_coord))
                             if not is_in_reg:
@@ -2050,6 +2104,7 @@ class JosekiExplorerSession:
                 for _ts, _gn, pjob in self._prefetch_in_flight.values()
             )
             if added > 0 or layer_inflight:
+                self._note_bfs_batch_unlocked(layer_d, added)
                 self._bfs_active_layer = layer_d
                 return added
 
@@ -2291,6 +2346,8 @@ class JosekiExplorerSession:
                     _qid, job, analysis, failed = self._completed_jobs.popleft()
                     if not job.is_prefetch:
                         had_fg_completions = True
+                    elif job.epoch == self._context_epoch:
+                        self._bfs_layer_done += 1
                     if job.epoch == self._context_epoch:
                         self._apply_completed_job_unlocked(job, analysis, failed)
 

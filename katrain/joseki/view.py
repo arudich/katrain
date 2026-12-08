@@ -76,6 +76,8 @@ class JosekiProgressBar(Widget):
 
     value = NumericProperty(0.0)
     max = NumericProperty(1.0)
+    bar_h = NumericProperty(10.0)  # bar thickness in dp
+    tooltip_text = StringProperty("")
 
 
 class JosekiMatchRow(RecycleDataViewBehavior, LeftButtonBehavior, BGBoxLayout):
@@ -200,20 +202,20 @@ _JOSEKI_KV = """
         Color:
             rgba: Theme.BACKGROUND_COLOR
         RoundedRectangle:
-            pos: self.x, self.center_y - dp(5)
-            size: self.width, dp(10)
-            radius: [dp(4)]
+            pos: self.x, self.center_y - dp(self.bar_h) / 2
+            size: self.width, dp(self.bar_h)
+            radius: [dp(min(4, self.bar_h / 2))]
         Color:
             rgba: Theme.BUTTON_INACTIVE_COLOR
         Line:
-            rounded_rectangle: (self.x, self.center_y - dp(5), self.width, dp(10), dp(4))
+            rounded_rectangle: (self.x, self.center_y - dp(self.bar_h) / 2, self.width, dp(self.bar_h), dp(min(4, self.bar_h / 2)))
             width: 1
         Color:
             rgba: Theme.PLAY_ANALYZE_TAB_COLOR if self.value > 0.002 else (0, 0, 0, 0)
         RoundedRectangle:
-            pos: self.x, self.center_y - dp(5)
-            size: max(dp(4), self.width * min(1.0, max(0.0, self.value / max(1e-6, self.max)))) if self.value > 0.002 else 0, dp(10)
-            radius: [dp(4)]
+            pos: self.x, self.center_y - dp(self.bar_h) / 2
+            size: max(dp(min(4, self.bar_h / 2)), self.width * min(1.0, max(0.0, self.value / max(1e-6, self.max)))) if self.value > 0.002 else 0, dp(self.bar_h)
+            radius: [dp(min(4, self.bar_h / 2))]
 
 <JosekiMatchRow>:
     orientation: 'horizontal'
@@ -1002,6 +1004,7 @@ _JOSEKI_KV = """
                                 JosekiProgressBar:
                                     max: 1.0
                                     value: root.pattern_progress_frac
+                                    tooltip_text: 'Pattern search: progress scanning the active game packs for your stones and highlighted region.'
                                     size_hint_y: None
                                     height: dp(10)
 
@@ -1046,7 +1049,7 @@ _JOSEKI_KV = """
                             # Joseki Line & Max-Loss Filter Card
                             JosekiSectionCard:
                                 size_hint_y: None
-                                height: dp(184)
+                                height: dp(197)
                                 spacing: dp(5)
                                 Label:
                                     text: i18n._('deepjoseki:tree_controls_title')
@@ -1214,8 +1217,17 @@ _JOSEKI_KV = """
                                 JosekiProgressBar:
                                     max: 1.0
                                     value: root.tree_progress_frac
+                                    tooltip_text: 'Current position: progress evaluating the games and candidate moves for the line on screen. The board is complete when this bar is full.'
                                     size_hint_y: None
                                     height: dp(12)
+
+                                JosekiProgressBar:
+                                    max: 1.0
+                                    value: root.bfs_progress_frac
+                                    bar_h: 4
+                                    tooltip_text: root.bfs_bar_tooltip
+                                    size_hint_y: None
+                                    height: dp(8)
 
                                 Label:
                                     text: root.tree_status_text
@@ -1356,6 +1368,11 @@ class DeepJosekiScreen(Screen):
     explorer_has_multi_turns = BooleanProperty(False)
     explorer_same_game_turn_text = StringProperty("")
     tree_progress_frac = NumericProperty(0.0)
+    bfs_progress_frac = NumericProperty(0.0)
+    bfs_bar_tooltip = StringProperty(
+        "Precompute (BFS): background look-ahead from the line on screen, local moves only, "
+        "so the next clicks load instantly."
+    )
     tree_status_text = StringProperty("")
     tree_games_header_text = StringProperty("Matching Games")
 
@@ -3357,6 +3374,24 @@ class DeepJosekiScreen(Screen):
         if self._ensure_explorer_ready() and self.explorer_session is not None:
             self.explorer_session.reset_line()
 
+    @staticmethod
+    def _format_bfs_bar_tooltip(snap: ExplorerSnapshot) -> str:
+        base = (
+            "Precompute (BFS): background look-ahead from the line on screen, local moves only, "
+            "so the next clicks load instantly. "
+        )
+        if snap.bfs_depth <= 0:
+            return base + "Off (BFS: 0)."
+        if snap.busy:
+            state = "Waiting for the current position to finish."
+        elif snap.bfs_progress_frac >= 1.0:
+            state = f"Done to depth {snap.bfs_depth}."
+        elif snap.bfs_active_layer > 0:
+            state = f"Working on depth {snap.bfs_active_layer} of {snap.bfs_depth}."
+        else:
+            state = f"Target depth {snap.bfs_depth}."
+        return base + state + " The bar is an estimate: the tree is discovered as it is searched."
+
     def _apply_explorer_snapshot(self, snap: ExplorerSnapshot) -> None:
         # The game we want selected: one we are still waiting to reappear, else the one selected now.
         wanted_gid: Optional[str] = self._preferred_selected_game_id
@@ -3372,6 +3407,8 @@ class DeepJosekiScreen(Screen):
             mask_bb=self._current_mask_bb(),
         )
         self.tree_progress_frac = snap.progress_frac
+        self.bfs_progress_frac = snap.bfs_progress_frac
+        self.bfs_bar_tooltip = self._format_bfs_bar_tooltip(snap)
         self.tree_status_text = snap.status_text
 
         active = snap.active_seq
