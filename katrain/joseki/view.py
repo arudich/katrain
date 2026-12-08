@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -619,8 +620,13 @@ _JOSEKI_KV = """
                         shorten: True
                         shorten_from: 'right'
                     JosekiChoiceChip:
+                        text: 'Previous'
+                        tooltip_text: 'Pick a sort order and filter you already used in the active Save State, so its saved evaluations are reused.'
+                        height: dp(22)
+                        on_left_release: root.open_previous_filters_popup()
+                    JosekiChoiceChip:
                         text: root.save_chip_text
-                        tooltip_text: 'Create, load, or manage continuous Save States for your filter pattern and computed variations.'
+                        tooltip_text: 'Create, load, or manage continuous Save States for your pattern, and switch back to filters you already explored in the active one.'
                         is_active: root.has_active_save
                         height: dp(22)
                         on_left_release: root.open_save_states_popup()
@@ -1400,6 +1406,9 @@ class DeepJosekiScreen(Screen):
         self.active_save_store: Optional[JosekiSaveStore] = None
         self._declined_save_pattern_key: Optional[Tuple[int, int, int]] = None
         self._restoring_save_state: bool = False
+        self._pending_restore: Optional[Dict] = None
+        self._filter_history: List[Dict] = []
+        self._pinned_packs: Optional[List[str]] = None  # game packs the active Save State searches
         self._preferred_selected_game_id: Optional[str] = None
 
         super().__init__(**kwargs)
@@ -1615,6 +1624,7 @@ class DeepJosekiScreen(Screen):
             self.current_rank_filter(),
             bool(self.allow_handicap),
             len(self.datasets.games),
+            tuple(self._pinned_packs or ()) if self.active_save_store is not None else (),
         )
 
     def switch_stage_tab(self, tab_name: str) -> None:
@@ -2358,12 +2368,22 @@ class DeepJosekiScreen(Screen):
             "full_seq": seq_raw,
             "cursor": cur_val,
             "selected_game_id": sel_gid,
+            "filter_history": self._filter_history,
+            "pinned_packs": self._pinned_packs,
         }
 
     def _sync_save_ui_settings(self) -> None:
-        if self._restoring_save_state or self.active_save_store is None:
+        if self._restoring_save_state or self._pending_restore is not None or self.active_save_store is None:
             return
-        self.active_save_store.update_ui_settings(self._collect_ui_settings_dict())
+        if self._pinned_packs is None and self.datasets.loaded_db_paths:
+            # First time this save sees loaded packs: pin it to them so later downloads don't change its games.
+            self._pinned_packs = self._active_pack_ids()
+        settings = self._collect_ui_settings_dict()
+        if self.explorer_session is not None and self.active_stage_tab == "tree":
+            # A tree is being computed with these settings: remember them as a filter that has saved data.
+            self._record_filter_use(settings)
+            settings["filter_history"] = self._filter_history
+        self.active_save_store.update_ui_settings(settings)
 
     def _update_save_chip(self) -> None:
         st = self.active_save_store
@@ -2378,6 +2398,8 @@ class DeepJosekiScreen(Screen):
     def detach_save_state(self) -> None:
         st = self.active_save_store
         self.active_save_store = None
+        self._filter_history = []
+        self._pinned_packs = None
         self._update_save_chip()
         if st is not None:
             st.close()
@@ -2399,16 +2421,9 @@ class DeepJosekiScreen(Screen):
                 saves_dir=saves_dir,
             )
             store.attach_eval_cache(self.eval_cache, seed_existing_from_ram=True)
-            if self.current_matches and self._last_searched_sig is not None:
-                rf = self.current_rank_filter()
-                excl_hc = not bool(self.allow_handicap)
-                scanned_ids = [
-                    g.stable_id
-                    for g in self.datasets.games
-                    if (not excl_hc or not g.is_handicap_or_setup) and rf.matches(g.black_rank, g.white_rank)
-                ]
-                store.record_pattern_scan_results(self.current_matches, scanned_ids)
             self.active_save_store = store
+            self._filter_history = []
+            self._pinned_packs = self._active_pack_ids() if self.datasets.loaded_db_paths else None
             self._declined_save_pattern_key = None
             self._update_save_chip()
             self._sync_save_ui_settings()
@@ -2417,8 +2432,366 @@ class DeepJosekiScreen(Screen):
             self.search_status_text = f"Could not create save state: {exc}"
             return None
 
+    def _apply_saved_settings(self, ui: Dict) -> None:
+        """Write saved filter / sort / explorer settings back into the controls (only keys present in `ui`)."""
+        if "min_rank_tier" in ui:
+            self.min_rank_tier = str(ui["min_rank_tier"] or "kyu")
+        if "max_rank_tier" in ui:
+            self.max_rank_tier = str(ui["max_rank_tier"] or "pro")
+        if self.inp_min_rank is not None and "min_rank_text" in ui:
+            self.inp_min_rank.text = str(ui["min_rank_text"])
+        if self.inp_max_rank is not None and "max_rank_text" in ui:
+            self.inp_max_rank.text = str(ui["max_rank_text"])
+
+        req_both = bool(ui.get("require_both_ranks", self.require_both_ranks))
+        incl_unr = bool(ui.get("include_unranked", self.include_unranked))
+        allow_hc = bool(ui.get("allow_handicap", self.allow_handicap))
+        self.require_both_ranks = req_both
+        self.include_unranked = incl_unr
+        self.allow_handicap = allow_hc
+        if "both_ranks_toggle" in self.ids:
+            self.ids.both_ranks_toggle.state = "down" if req_both else "normal"
+        if self.include_unranked_toggle is not None:
+            self.include_unranked_toggle.state = "down" if incl_unr else "normal"
+        if self.allow_handicap_toggle is not None:
+            self.allow_handicap_toggle.state = "down" if allow_hc else "normal"
+
+        if self.inp_sort_open is not None and "sort_open_text" in ui:
+            self.inp_sort_open.text = str(ui["sort_open_text"])
+        if self.inp_sort_mid is not None and "sort_mid_text" in ui:
+            self.inp_sort_mid.text = str(ui["sort_mid_text"])
+        if self.inp_sort_end is not None and "sort_end_text" in ui:
+            self.inp_sort_end.text = str(ui["sort_end_text"])
+        if self.inp_sort_ideal_rank is not None and "sort_ideal_text" in ui:
+            self.inp_sort_ideal_rank.text = str(ui["sort_ideal_text"])
+        if "sort_ideal_tier" in ui:
+            self.sort_ideal_tier = str(ui["sort_ideal_tier"])
+        if self.inp_sort_skill_wt is not None and "sort_skill_wt_text" in ui:
+            self.inp_sort_skill_wt.text = str(ui["sort_skill_wt_text"])
+        if self.inp_sort_loss_wt is not None and "sort_loss_wt_text" in ui:
+            self.inp_sort_loss_wt.text = str(ui["sort_loss_wt_text"])
+        if "sort_thick_target" in ui:
+            self.sort_thick_target = str(ui["sort_thick_target"])
+        if self.inp_sort_thick_wt is not None and "sort_thick_wt_text" in ui:
+            self.inp_sort_thick_wt.text = str(ui["sort_thick_wt_text"])
+        self.sort_expanded = bool(ui.get("sort_expanded", self.sort_expanded))
+        if "sort_sm" in self.ids:
+            self.ids.sort_sm.current = "open" if self.sort_expanded else "closed"
+
+        if "explorer_first_player" in ui:
+            self.explorer_first_player = str(ui["explorer_first_player"] or "W")
+        if self.inp_explorer_max_loss is not None and "max_loss_text" in ui:
+            self.inp_explorer_max_loss.text = str(ui["max_loss_text"])
+        if self.inp_min_outside_games is not None and "min_outside_text" in ui:
+            self.inp_min_outside_games.text = str(ui["min_outside_text"])
+        if self.inp_rollout_visits is not None and "eval_visits_text" in ui:
+            self.inp_rollout_visits.text = str(ui["eval_visits_text"])
+        if self.inp_explorer_max_games is not None and "max_games_text" in ui:
+            self.inp_explorer_max_games.text = str(ui["max_games_text"])
+        if self.inp_hover_pv_len is not None and "hover_len_text" in ui:
+            self.inp_hover_pv_len.text = str(ui["hover_len_text"])
+            self.explorer_hover_pv_len = self._parse_int(self.inp_hover_pv_len, 10, 1)
+        if self.inp_bfs_depth is not None and "bfs_depth_text" in ui:
+            self.inp_bfs_depth.text = str(ui["bfs_depth_text"])
+
+        self._highlight_opacity_setup = float(ui.get("highlight_opacity_setup", self._highlight_opacity_setup))
+        self._highlight_opacity_tree = float(ui.get("highlight_opacity_tree", self._highlight_opacity_tree))
+
+    # --- Previous filters remembered inside the active Save State ---
+
+    _FILTER_KEYS = (
+        "min_rank_text",
+        "min_rank_tier",
+        "max_rank_text",
+        "max_rank_tier",
+        "require_both_ranks",
+        "include_unranked",
+        "allow_handicap",
+        "sort_open_text",
+        "sort_mid_text",
+        "sort_end_text",
+        "sort_ideal_text",
+        "sort_ideal_tier",
+        "sort_skill_wt_text",
+        "sort_loss_wt_text",
+        "sort_thick_target",
+        "sort_thick_wt_text",
+        "explorer_first_player",
+        "max_loss_text",
+        "min_outside_text",
+        "eval_visits_text",
+        "max_games_text",
+    )
+    _FILTER_HISTORY_MAX = 20
+
+    def _active_pack_ids(self) -> List[str]:
+        return sorted(Path(p).stem for p in self.datasets.loaded_db_paths)
+
+    # --- Pack pinning: a Save State keeps searching the game packs it was explored with ---
+
+    def _effective_pack_ids(self) -> List[str]:
+        """Packs actually searched: all active packs, limited to the active save's pinned packs."""
+        active = self._active_pack_ids()
+        if self.active_save_store is None or self._pinned_packs is None:
+            return active
+        pins = set(self._pinned_packs)
+        return [pid for pid in active if pid in pins]
+
+    def _unpinned_new_pack_ids(self) -> List[str]:
+        if self.active_save_store is None or self._pinned_packs is None:
+            return []
+        pins = set(self._pinned_packs)
+        return [pid for pid in self._active_pack_ids() if pid not in pins]
+
+    def _search_games_subset(self) -> Optional[List]:
+        """`None` to search everything, else only the games from the active save's pinned packs."""
+        if not self._unpinned_new_pack_ids():
+            return None
+        pins = set(self._pinned_packs or ())
+        in_pin: Dict[str, bool] = {}
+        out = []
+        for g in self.datasets.games:
+            ok = in_pin.get(g.db_path)
+            if ok is None:
+                ok = in_pin[g.db_path] = Path(g.db_path).stem in pins
+            if ok:
+                out.append(g)
+        return out
+
+    def _pin_note(self) -> str:
+        new = self._unpinned_new_pack_ids()
+        if not new:
+            return ""
+        return f" [save pinned to {len(self._effective_pack_ids())} packs; {len(new)} newer not included]"
+
+    def include_new_packs_in_save(self) -> None:
+        """Widen the active save to every currently active pack, then re-run the search."""
+        if self.active_save_store is None:
+            return
+        self._pinned_packs = sorted(set(self._pinned_packs or ()) | set(self._active_pack_ids()))
+        self._sync_save_ui_settings()
+        self.active_save_store.flush_sync()
+        bw = self.board_widget
+        if bw is None or bw.mask_bb == 0:
+            return
+        if self.active_stage_tab == "tree":
+            seq: Tuple = ()
+            cursor = 0
+            if self.explorer_snapshot is not None:
+                seq = tuple(self.explorer_snapshot.full_seq)
+                cursor = int(self.explorer_snapshot.cursor)
+            self._show_tree_loading("Including new packs")
+            self.run_pattern_search_async(
+                restore={"to_tree": True, "seq": seq, "cursor": cursor, "status": "Including new packs"},
+            )
+        else:
+            self.run_pattern_search_async()
+
+    def confirm_include_new_packs(self, on_done=None) -> None:
+        from kivy.uix.label import Label
+
+        new = self._unpinned_new_pack_ids()
+        if not new:
+            return
+        box = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(12))
+        msg = Label(
+            text=(
+                f"Add {len(new)} newer game pack{'s' if len(new) != 1 else ''} to this Save State "
+                f"({', '.join(new)})?\n\n"
+                "Warning: new packs may result in needing to recompute for the same filters. "
+                "Games from the new packs can replace games this save has already evaluated."
+            ),
+            color=Theme.TEXT_COLOR,
+            font_size=sp(12.5),
+            halign="left",
+            valign="middle",
+        )
+        msg.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        box.add_widget(msg)
+        btns = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(34), spacing=dp(10))
+        btns.add_widget(Widget(size_hint_x=1))
+        cancel_btn = AutoSizedRectangleButton(text="Cancel", size_hint_y=None, height=dp(32), padding_x=dp(14))
+        ok_btn = AutoSizedRectangleButton(
+            text="Include New Packs",
+            size_hint_y=None,
+            height=dp(32),
+            padding_x=dp(16),
+            background_color=Theme.PLAY_ANALYZE_TAB_COLOR,
+            text_color=Theme.BOX_BACKGROUND_COLOR,
+        )
+        btns.add_widget(cancel_btn)
+        btns.add_widget(ok_btn)
+        box.add_widget(btns)
+        popup = Popup(
+            title="Include New Game Packs in This Save State?",
+            content=box,
+            size_hint=(None, None),
+            size=(dp(600), dp(230)),
+            background_color=Theme.BACKGROUND_COLOR,
+        )
+
+        def _ok(*_a):
+            popup.dismiss()
+            self.include_new_packs_in_save()
+            if on_done is not None:
+                on_done()
+
+        ok_btn.bind(on_left_release=_ok)
+        cancel_btn.bind(on_left_release=lambda *_a: popup.dismiss())
+        popup.open()
+
+    def _filter_label(self, st: Dict) -> str:
+        lo = f"{st.get('min_rank_text', '')}{str(st.get('min_rank_tier', ''))[:1]}"
+        hi = f"{st.get('max_rank_text', '')}{str(st.get('max_rank_tier', ''))[:1]}"
+        flags = [
+            "both players" if st.get("require_both_ranks") else "either player",
+            *(["+unranked"] if st.get("include_unranked") else []),
+            *(["+handicap"] if st.get("allow_handicap") else []),
+        ]
+        first = "W" if st.get("explorer_first_player") == "W" else "B"
+        return (
+            f"Sort: {st.get('_sort_label', '?')}  |  Ranks {lo}-{hi} ({', '.join(flags)})  |  {first} first  |  "
+            f"MaxLoss {st.get('max_loss_text', '?')}  Out>={st.get('min_outside_text', '?')}  "
+            f"MaxG {st.get('max_games_text', '?')}  EvalVis {st.get('eval_visits_text', '?')}"
+        )
+
+    def _record_filter_use(self, all_settings: Dict) -> None:
+        """Remember the filter + sort settings a Joseki Tree was actually computed with (most recent first)."""
+        st = {k: all_settings[k] for k in self._FILTER_KEYS if k in all_settings}
+        st["_sort_label"] = self.sort_summary_text
+        entry = {"settings": st, "packs": self._effective_pack_ids(), "used_at": time.time()}
+        hist = [e for e in self._filter_history if e.get("settings") != st]
+        self._filter_history = [entry, *hist][: self._FILTER_HISTORY_MAX]
+
+    def apply_previous_filter(self, idx: int) -> None:
+        if not (0 <= idx < len(self._filter_history)) or self.board_widget is None:
+            return
+        st = dict(self._filter_history[idx].get("settings") or {})
+        keep_line = st.get("explorer_first_player", self.explorer_first_player) == self.explorer_first_player
+        seq: Tuple = ()
+        cursor = 0
+        if keep_line and self.explorer_snapshot is not None:
+            seq = tuple(self.explorer_snapshot.full_seq)
+            cursor = int(self.explorer_snapshot.cursor)
+        self._restoring_save_state = True
+        try:
+            self._apply_saved_settings(st)
+            self.current_sort_config()
+        finally:
+            self._restoring_save_state = False
+        self.active_stage_tab = "tree"
+        if self.stage_sm is not None:
+            self.stage_sm.transition = NoTransition()
+            self.stage_sm.current = "tree"
+        self.highlight_opacity_val = self._highlight_opacity_tree
+        self._show_tree_loading("Applying previous filter")
+        self.run_pattern_search_async(
+            restore={"to_tree": True, "seq": seq, "cursor": cursor, "status": "Applying previous filter"},
+        )
+
+    def _show_tree_loading(self, what: str) -> None:
+        """Make it obvious that a load is in progress and will finish on its own in a few seconds."""
+        self.explorer_matched_games = []
+        self.selected_tree_game_idx = -1
+        self._refresh_tree_games_rv()
+        self.tree_games_header_text = f"{what}... games appear here in a few seconds"
+        self.explorer_seq_text = "Loading..."
+        self.tree_progress_frac = 0.04
+        self.bfs_progress_frac = 0.0
+
+    def open_previous_filters_popup(self) -> None:
+        from datetime import datetime
+
+        from kivy.uix.label import Label
+
+        box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(12))
+        info = Label(
+            text=(
+                "Sort orders and filters this Save State has already been explored with, most recent first. "
+                "Picking one re-applies it, so the saved evaluations for it are reused."
+            ),
+            size_hint_y=None,
+            height=dp(38),
+            color=Theme.TEXT_COLOR,
+            font_size=sp(12),
+            halign="left",
+            valign="middle",
+        )
+        info.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        box.add_widget(info)
+        scroll = ScrollView(size_hint=(1, 1))
+        rows = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(6))
+        rows.bind(minimum_height=rows.setter("height"))
+        scroll.add_widget(rows)
+        box.add_widget(scroll)
+        close_btn = AutoSizedRectangleButton(
+            text="Close", size_hint_y=None, height=dp(34), padding_x=dp(20), pos_hint={"right": 1.0}
+        )
+        box.add_widget(close_btn)
+        popup = Popup(
+            title="Previous Sort Orders & Filters in This Save State",
+            content=box,
+            size_hint=(None, None),
+            size=(dp(860), dp(460)),
+            background_color=Theme.BACKGROUND_COLOR,
+        )
+        packs_now = self._effective_pack_ids()
+        if not self._filter_history:
+            why = (
+                "No Save State is active. Create or load one with the Save button; the sort orders and filters "
+                "you then use in the Joseki Tree are remembered here."
+                if self.active_save_store is None
+                else "Nothing recorded yet. Sort orders and filters are remembered once the Joseki Tree has loaded with them."
+            )
+            empty = Label(
+                text=why, size_hint_y=None, height=dp(48), color=Theme.MENU_ITEM_SHORTCUT_COLOR, font_size=sp(12)
+            )
+            empty.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+            rows.add_widget(empty)
+        for idx, entry in enumerate(self._filter_history):
+            card = BGBoxLayout(
+                orientation="horizontal",
+                size_hint_y=None,
+                height=dp(56),
+                padding=[dp(10), dp(4)],
+                spacing=dp(8),
+                background_color=Theme.LIGHTER_BACKGROUND_COLOR if idx == 0 else Theme.BOX_BACKGROUND_COLOR,
+                outline_color=Theme.PLAY_ANALYZE_TAB_COLOR if idx == 0 else Theme.BUTTON_INACTIVE_COLOR,
+                outline_width=1.0,
+            )
+            ts = float(entry.get("used_at") or 0.0)
+            when = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts > 0 else ""
+            pack_note = (
+                ""
+                if list(entry.get("packs") or []) == packs_now
+                else "  |  game packs differ from when this was used, so some games may be new"
+            )
+            texts = BoxLayout(orientation="vertical", size_hint_x=1)
+            for txt, size, col in (
+                (self._filter_label(entry.get("settings") or {}), sp(12), Theme.TEXT_COLOR),
+                (f"{'Current' if idx == 0 else 'Used'} {when}{pack_note}", sp(11), Theme.MENU_ITEM_SHORTCUT_COLOR),
+            ):
+                lbl = Label(text=txt, font_size=size, color=col, halign="left", valign="middle", shorten=True)
+                lbl.shorten_from = "right"
+                lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+                texts.add_widget(lbl)
+            card.add_widget(texts)
+            use_btn = AutoSizedRectangleButton(
+                text="Use", size_hint_y=None, height=dp(30), padding_x=dp(14), pos_hint={"center_y": 0.5}
+            )
+
+            def _use(_b, i=idx):
+                popup.dismiss()
+                self.apply_previous_filter(i)
+
+            use_btn.bind(on_left_release=_use)
+            card.add_widget(use_btn)
+            rows.add_widget(card)
+        close_btn.bind(on_left_release=lambda *_a: popup.dismiss())
+        popup.open()
+
     def load_save_state(self, path: Path) -> bool:
-        """Restore a `.jstate` Save State, trusting saved game IDs first and tolerating missing packs."""
+        """Restore a `.jstate` Save State: evaluations load at once, matching games are re-found in the background."""
         bw = self.board_widget
         if bw is None:
             return False
@@ -2438,6 +2811,14 @@ class DeepJosekiScreen(Screen):
         self._update_save_chip()
 
         ui = store.ui_settings
+        raw_hist = ui.get("filter_history")
+        self._filter_history = [
+            e for e in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(e, dict) and e.get("settings")
+        ]
+        raw_pins = ui.get("pinned_packs")
+        self._pinned_packs = [str(x) for x in raw_pins] if isinstance(raw_pins, list) else None
+        if self._pinned_packs is None and self.datasets.loaded_db_paths:
+            self._pinned_packs = self._active_pack_ids()
         self._restoring_save_state = True
         try:
             bw.load_pattern_spec(
@@ -2446,65 +2827,7 @@ class DeepJosekiScreen(Screen):
                 region_ops=list(store.pattern.region_ops),
                 mask_bb=store.pattern.mask_bb,
             )
-            self.min_rank_tier = str(ui.get("min_rank_tier") or "kyu")
-            self.max_rank_tier = str(ui.get("max_rank_tier") or "pro")
-            if self.inp_min_rank is not None and "min_rank_text" in ui:
-                self.inp_min_rank.text = str(ui["min_rank_text"])
-            if self.inp_max_rank is not None and "max_rank_text" in ui:
-                self.inp_max_rank.text = str(ui["max_rank_text"])
-
-            req_both = bool(ui.get("require_both_ranks", True))
-            incl_unr = bool(ui.get("include_unranked", False))
-            allow_hc = bool(ui.get("allow_handicap", False))
-            self.require_both_ranks = req_both
-            self.include_unranked = incl_unr
-            self.allow_handicap = allow_hc
-            if "both_ranks_toggle" in self.ids:
-                self.ids.both_ranks_toggle.state = "down" if req_both else "normal"
-            if self.include_unranked_toggle is not None:
-                self.include_unranked_toggle.state = "down" if incl_unr else "normal"
-            if self.allow_handicap_toggle is not None:
-                self.allow_handicap_toggle.state = "down" if allow_hc else "normal"
-
-            if self.inp_sort_open is not None and "sort_open_text" in ui:
-                self.inp_sort_open.text = str(ui["sort_open_text"])
-            if self.inp_sort_mid is not None and "sort_mid_text" in ui:
-                self.inp_sort_mid.text = str(ui["sort_mid_text"])
-            if self.inp_sort_end is not None and "sort_end_text" in ui:
-                self.inp_sort_end.text = str(ui["sort_end_text"])
-            if self.inp_sort_ideal_rank is not None and "sort_ideal_text" in ui:
-                self.inp_sort_ideal_rank.text = str(ui["sort_ideal_text"])
-            if "sort_ideal_tier" in ui:
-                self.sort_ideal_tier = str(ui["sort_ideal_tier"])
-            if self.inp_sort_skill_wt is not None and "sort_skill_wt_text" in ui:
-                self.inp_sort_skill_wt.text = str(ui["sort_skill_wt_text"])
-            if self.inp_sort_loss_wt is not None and "sort_loss_wt_text" in ui:
-                self.inp_sort_loss_wt.text = str(ui["sort_loss_wt_text"])
-            if "sort_thick_target" in ui:
-                self.sort_thick_target = str(ui["sort_thick_target"])
-            if self.inp_sort_thick_wt is not None and "sort_thick_wt_text" in ui:
-                self.inp_sort_thick_wt.text = str(ui["sort_thick_wt_text"])
-            self.sort_expanded = bool(ui.get("sort_expanded", False))
-            if "sort_sm" in self.ids:
-                self.ids.sort_sm.current = "open" if self.sort_expanded else "closed"
-
-            self.explorer_first_player = str(ui.get("explorer_first_player") or "W")
-            if self.inp_explorer_max_loss is not None and "max_loss_text" in ui:
-                self.inp_explorer_max_loss.text = str(ui["max_loss_text"])
-            if self.inp_min_outside_games is not None and "min_outside_text" in ui:
-                self.inp_min_outside_games.text = str(ui["min_outside_text"])
-            if self.inp_rollout_visits is not None and "eval_visits_text" in ui:
-                self.inp_rollout_visits.text = str(ui["eval_visits_text"])
-            if self.inp_explorer_max_games is not None and "max_games_text" in ui:
-                self.inp_explorer_max_games.text = str(ui["max_games_text"])
-            if self.inp_hover_pv_len is not None and "hover_len_text" in ui:
-                self.inp_hover_pv_len.text = str(ui["hover_len_text"])
-                self.explorer_hover_pv_len = self._parse_int(self.inp_hover_pv_len, 10, 1)
-            if self.inp_bfs_depth is not None and "bfs_depth_text" in ui:
-                self.inp_bfs_depth.text = str(ui["bfs_depth_text"])
-
-            self._highlight_opacity_setup = float(ui.get("highlight_opacity_setup", 1.0))
-            self._highlight_opacity_tree = float(ui.get("highlight_opacity_tree", 0.45))
+            self._apply_saved_settings(ui)
             self.current_sort_config()
         finally:
             self._restoring_save_state = False
@@ -2535,33 +2858,38 @@ class DeepJosekiScreen(Screen):
             )
             return True
 
-        self.run_pattern_search()
-        if saved_tab == "tree" or saved_seq:
-            self.active_stage_tab = "tree"
-            if self.stage_sm is not None:
-                self.stage_sm.transition = NoTransition()
-                self.stage_sm.current = "tree"
-            self.highlight_opacity_val = self._highlight_opacity_tree
+        # Pattern matches are not stored in the save (a rescan takes ~3s), so re-run the search in the
+        # background and finish restoring the joseki line once it completes.
+        to_tree = saved_tab == "tree" or bool(saved_seq)
+        target_tab = "tree" if to_tree else "pattern"
+        self.active_stage_tab = target_tab
+        if self.stage_sm is not None:
+            self.stage_sm.transition = NoTransition()
+            self.stage_sm.current = target_tab
+        self.highlight_opacity_val = self._highlight_opacity_tree if to_tree else self._highlight_opacity_setup
+        what = f"Loading save '{store.title}' ({loaded_nodes:,} saved evaluations ready)"
+        if to_tree:
+            self._show_tree_loading(what)
+        self.run_pattern_search_async(
+            then_init_tree=False,
+            restore={"to_tree": to_tree, "seq": tuple(saved_seq), "cursor": saved_cursor, "status": what},
+        )
+        return True
+
+    def _finish_save_restore(self, restore: Dict) -> None:
+        if restore.get("to_tree"):
             self.init_explorer_session(
                 force=True,
                 preserve_line=False,
-                explicit_seq=tuple(saved_seq),
-                explicit_cursor=saved_cursor,
+                explicit_seq=restore.get("seq") or (),
+                explicit_cursor=restore.get("cursor"),
             )
-        else:
-            self.active_stage_tab = "pattern"
-            if self.stage_sm is not None:
-                self.stage_sm.transition = NoTransition()
-                self.stage_sm.current = "pattern"
-            self.highlight_opacity_val = self._highlight_opacity_setup
-            if self._preferred_selected_game_id:
-                for idx, sp in enumerate(self.current_matches):
-                    if sp.game.stable_id == self._preferred_selected_game_id:
-                        self.select_match_index(idx)
-                        break
-                self._preferred_selected_game_id = None
-
-        return True
+        elif self._preferred_selected_game_id:
+            for idx, sp in enumerate(self.current_matches):
+                if sp.game.stable_id == self._preferred_selected_game_id:
+                    self.select_match_index(idx)
+                    break
+            self._preferred_selected_game_id = None
 
     def on_search_matches_clicked(self) -> None:
         bw = self.board_widget
@@ -2767,9 +3095,38 @@ class DeepJosekiScreen(Screen):
             height=dp(30),
             padding_x=dp(10),
         )
+        filters_btn = AutoSizedRectangleButton(
+            text="Previous Filters...",
+            size_hint_y=None,
+            height=dp(30),
+            padding_x=dp(10),
+        )
         create_row.add_widget(new_name_inp)
         create_row.add_widget(create_btn)
+        create_row.add_widget(filters_btn)
         create_row.add_widget(detach_btn)
+
+        # Pack pinning row: which game packs the active save searches + opt-in for newer packs
+        pin_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(30), spacing=dp(6))
+        pin_lbl = Label(
+            text="",
+            size_hint_x=1,
+            color=Theme.MENU_ITEM_SHORTCUT_COLOR,
+            font_size=sp(11.5),
+            halign="left",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
+        )
+        pin_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        pin_btn = AutoSizedRectangleButton(
+            text="Include New Packs...",
+            size_hint_y=None,
+            height=dp(28),
+            padding_x=dp(10),
+        )
+        pin_row.add_widget(pin_lbl)
+        pin_row.add_widget(pin_btn)
 
         # Import custom `.jstate` path row
         imp_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(30), spacing=dp(6))
@@ -2811,6 +3168,7 @@ class DeepJosekiScreen(Screen):
 
         box.add_widget(status_lbl)
         box.add_widget(create_row)
+        box.add_widget(pin_row)
         box.add_widget(imp_row)
         box.add_widget(scroll)
         box.add_widget(close_btn)
@@ -2835,6 +3193,21 @@ class DeepJosekiScreen(Screen):
                 status_lbl.text = "No active Save State attached. Load one below or save your current filter:"
 
             detach_btn.disabled = self.active_save_store is None
+            filters_btn.disabled = self.active_save_store is None
+            new_packs = self._unpinned_new_pack_ids()
+            pin_btn.disabled = not new_packs
+            if self.active_save_store is None:
+                pin_lbl.text = ""
+            elif self._pinned_packs is None:
+                pin_lbl.text = "Game packs: none loaded yet."
+            else:
+                eff = self._effective_pack_ids()
+                off = len(self._pinned_packs) - len(eff)
+                pin_lbl.text = (
+                    f"This save searches the {len(self._pinned_packs)} game packs it was explored with"
+                    + (f" ({off} currently switched off)" if off else "")
+                    + (f". {len(new_packs)} newer not included." if new_packs else ".")
+                )
             save_list.clear_widgets()
             items: List[SaveStateSummary] = list_save_states()
             if not items:
@@ -2880,10 +3253,7 @@ class DeepJosekiScreen(Screen):
                 sub_txt = (
                     f"Error: {item.corrupt_error}"
                     if item.corrupt_error
-                    else (
-                        f"Pattern: {item.pattern_desc}  |  {item.eval_node_count:,} evals  "
-                        f"|  {item.matched_game_count:,} matched games  |  Updated {ts_str}"
-                    )
+                    else (f"Pattern: {item.pattern_desc}  |  {item.eval_node_count:,} evals  |  Updated {ts_str}")
                 )
                 dl = Label(
                     text=sub_txt,
@@ -2948,6 +3318,13 @@ class DeepJosekiScreen(Screen):
             self.detach_save_state()
             _refresh_list()
 
+        def _on_filters(*_a):
+            popup.dismiss()
+            self.open_previous_filters_popup()
+
+        filters_btn.bind(on_left_release=_on_filters)
+        pin_btn.bind(on_left_release=lambda *_a: self.confirm_include_new_packs(on_done=_refresh_list))
+
         def _on_import_path(*_a):
             raw_p = imp_inp.text.strip()
             if not raw_p:
@@ -2967,7 +3344,8 @@ class DeepJosekiScreen(Screen):
         popup.open()
 
     def run_pattern_search(self) -> None:
-        """Synchronous pattern search (used by unit tests, Save State restore & direct callers)."""
+        """Synchronous pattern search (used by unit tests & direct callers)."""
+        self._pending_restore = None
         bw = self.board_widget
         if bw is None:
             return
@@ -2985,39 +3363,27 @@ class DeepJosekiScreen(Screen):
 
         rf = self.current_rank_filter()
         excl_hc = not bool(self.allow_handicap)
-        store = self.active_save_store
-        missing_note = ""
-        if store is not None and store.pattern.matches(bw.user_black_bb, bw.user_white_bb, bw.mask_bb):
-            spans, stats, rep = store.resolve_and_fill_pattern_matches(
-                datasets=self.datasets,
-                rank_filter=rf,
-                include_color_swap=True,
-                exclude_handicap=excl_hc,
-            )
-            if rep.missing_saved_games > 0:
-                missing_note = f" [{rep.missing_saved_games:,} saved games unavailable]"
-        else:
-            spans, stats = self.datasets.search_pattern(
-                mask_bb=bw.mask_bb,
-                user_black_bb=bw.user_black_bb,
-                user_white_bb=bw.user_white_bb,
-                rank_filter=rf,
-                include_color_swap=True,
-                exclude_handicap=excl_hc,
-            )
+        spans, stats = self.datasets.search_pattern(
+            mask_bb=bw.mask_bb,
+            user_black_bb=bw.user_black_bb,
+            user_white_bb=bw.user_white_bb,
+            rank_filter=rf,
+            include_color_swap=True,
+            exclude_handicap=excl_hc,
+            games_subset=self._search_games_subset(),
+        )
         self.current_matches = sort_pattern_spans(spans, self.current_sort_config(), mask_bb=bw.mask_bb)
         self._last_searched_sig = self._current_search_signature()
         self.selected_match_idx = -1
         self._refresh_matches_rv()
         self.pattern_progress_frac = 1.0
         self.pattern_searching = False
-        self.search_status_text = (
-            f"{stats.matched_spans:,} spans in {stats.matched_games:,} games ({stats.elapsed_sec:.2f}s){missing_note}"
-        )
+        self.search_status_text = f"{stats.matched_spans:,} spans in {stats.matched_games:,} games ({stats.elapsed_sec:.2f}s){self._pin_note()}"
         self._sync_save_ui_settings()
 
-    def run_pattern_search_async(self, then_init_tree: bool = False) -> None:
+    def run_pattern_search_async(self, then_init_tree: bool = False, restore: Optional[Dict] = None) -> None:
         """Non-blocking background pattern search so 75k+ games never freeze Kivy's UI thread."""
+        self._pending_restore = None
         bw = self.board_widget
         if bw is None:
             return
@@ -3030,6 +3396,8 @@ class DeepJosekiScreen(Screen):
             self.tree_status_text = i18n._("deepjoseki:err:no_games")
             return
 
+        # While a Save State restore waits on this search, saved settings must not be overwritten.
+        self._pending_restore = restore
         self._search_gen += 1
         gen = self._search_gen
         self._close_explorer_session()
@@ -3043,15 +3411,23 @@ class DeepJosekiScreen(Screen):
         excl_hc = not bool(self.allow_handicap)
         sort_cfg = self.current_sort_config()
         target_sig = self._current_search_signature()
-        store = self.active_save_store
-        use_store = store if (store is not None and store.pattern.matches(u_b, u_w, mask_bb)) else None
+        subset = self._search_games_subset()
+        pin_note = self._pin_note()
 
         self.pattern_searching = True
         self.pattern_progress_frac = 0.04
-        self.search_status_text = f"Scanning {len(self.datasets.games):,} games..."
+        n_games = len(subset) if subset is not None else len(self.datasets.games)
+        if restore is not None:
+            # Loading a save / previous filter: say so, and that it finishes by itself in a few seconds.
+            then_init_tree = bool(restore.get("to_tree"))
+            msg = f"{restore.get('status') or 'Loading'}: finding matching games in {n_games:,} games (about 3s)..."
+            self.search_status_text = msg
+        else:
+            msg = f"Scanning {n_games:,} games for pattern matches..."
+            self.search_status_text = f"Scanning {n_games:,} games..."
         if then_init_tree:
             self.tree_progress_frac = 0.04
-            self.tree_status_text = f"Scanning {len(self.datasets.games):,} games for pattern matches..."
+            self.tree_status_text = msg
 
         def _prog(frac: float) -> bool:
             if gen != self._search_gen:
@@ -3067,27 +3443,16 @@ class DeepJosekiScreen(Screen):
             return True
 
         def _worker() -> None:
-            missing_note = ""
-            if use_store is not None:
-                spans, stats, rep = use_store.resolve_and_fill_pattern_matches(
-                    datasets=self.datasets,
-                    rank_filter=rf,
-                    include_color_swap=True,
-                    exclude_handicap=excl_hc,
-                    progress_cb=_prog,
-                )
-                if rep.missing_saved_games > 0:
-                    missing_note = f" [{rep.missing_saved_games:,} saved games unavailable]"
-            else:
-                spans, stats = self.datasets.search_pattern(
-                    mask_bb=mask_bb,
-                    user_black_bb=u_b,
-                    user_white_bb=u_w,
-                    rank_filter=rf,
-                    include_color_swap=True,
-                    exclude_handicap=excl_hc,
-                    progress_cb=_prog,
-                )
+            spans, stats = self.datasets.search_pattern(
+                mask_bb=mask_bb,
+                user_black_bb=u_b,
+                user_white_bb=u_w,
+                rank_filter=rf,
+                include_color_swap=True,
+                exclude_handicap=excl_hc,
+                progress_cb=_prog,
+                games_subset=subset,
+            )
             if gen != self._search_gen:
                 return
             Clock.schedule_once(lambda _dt: setattr(self, "pattern_progress_frac", 0.88), 0)
@@ -3104,13 +3469,14 @@ class DeepJosekiScreen(Screen):
                 self._refresh_matches_rv()
                 self.pattern_progress_frac = 1.0
                 self.pattern_searching = False
-                self.search_status_text = (
-                    f"{stats.matched_spans:,} spans in {stats.matched_games:,} games "
-                    f"({stats.elapsed_sec:.2f}s){missing_note}"
-                )
-                self._sync_save_ui_settings()
-                if then_init_tree or self.active_stage_tab == "tree":
+                self.search_status_text = f"{stats.matched_spans:,} spans in {stats.matched_games:,} games ({stats.elapsed_sec:.2f}s){pin_note}"
+                restore_now = self._pending_restore
+                self._pending_restore = None
+                if restore_now is not None:
+                    self._finish_save_restore(restore_now)
+                elif then_init_tree or self.active_stage_tab == "tree":
                     self.init_explorer_session(force=True)
+                self._sync_save_ui_settings()
 
             Clock.schedule_once(_finish_ui, 0)
 

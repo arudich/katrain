@@ -23,6 +23,7 @@ from katrain.joseki.ranks import RankFilter
 from katrain.joseki.save_state import (
     JosekiSaveStore,
     PatternSpec,
+    SaveFormatError,
     decode_eval_entry,
     encode_eval_entry,
     list_save_states,
@@ -115,8 +116,7 @@ def test_save_state_umbrella_across_sort_orders_missing_packs_and_new_downloads(
     store.attach_eval_cache(eval_cache)
 
     # 1. Initial scan & compute under Sort Order A (Skill 9p, max_games=1) -> evaluates Pro game
-    spans_a, _stats_a, rep_a = store.resolve_and_fill_pattern_matches(ds, rank_filter=RankFilter())
-    assert rep_a.newly_scanned_games == 2
+    spans_a, _stats_a = ds.search_pattern(mask_bb=mask_bb, user_black_bb=ub, user_white_bb=0, rank_filter=RankFilter())
     assert len(spans_a) >= 2
 
     queries_sent = {"count": 0}
@@ -154,16 +154,28 @@ def test_save_state_umbrella_across_sort_orders_missing_packs_and_new_downloads(
     sess.close()
     store.close()  # flushes everything to `.jstate`
 
-    # 3. Verify 0 bitboard rescans & 0 KataGo queries needed when reopening `.jstate`!
+    # 3. Pattern matches are recomputed (not stored); 0 KataGo queries are needed when reopening `.jstate`!
     cache_restored = JosekiEvalCache()
     store2 = JosekiSaveStore.open_existing(store.path)
     loaded_n, _ = store2.attach_eval_cache(cache_restored)
     assert loaded_n > 0
     assert store2.ui_settings["bfs_depth_text"] == "2"
 
-    spans_restored, _st2, rep2 = store2.resolve_and_fill_pattern_matches(ds, rank_filter=RankFilter())
-    assert rep2.newly_scanned_games == 0
-    assert rep2.restored_games == 2
+    spans_restored, _st2 = ds.search_pattern(
+        mask_bb=mask_bb, user_black_bb=ub, user_white_bb=0, rank_filter=RankFilter()
+    )
+    assert {sp.game.stable_id for sp in spans_restored} == {"pack1:g1", "pack1:g2"}
+
+    # The save holds only evaluations: one row per starting board, no per-game scan bookkeeping.
+    import sqlite3
+
+    conn = sqlite3.connect(str(store.path))
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    n_boards = conn.execute("SELECT COUNT(*) FROM boards").fetchone()[0]
+    n_board_refs = conn.execute("SELECT COUNT(DISTINCT board_id) FROM eval_nodes").fetchone()[0]
+    conn.close()
+    assert tables == {"meta", "boards", "eval_nodes", "extended_pvs"}
+    assert n_boards == n_board_refs == len({k[0] for k in cache_restored.export_snapshot()[0]})
 
     queries_sent["count"] = 0
     sess2 = JosekiExplorerSession(
@@ -181,16 +193,15 @@ def test_save_state_umbrella_across_sort_orders_missing_packs_and_new_downloads(
     sess2.close()
 
     # 4. Simulate downloading a NEW pack (`pack_two.db` with a 9p game):
-    #    - `resolve_and_fill_pattern_matches` trusts `pack1` games implicitly (`newly_scanned_games == 1`)!
+    #    - The rescan simply picks the new game up alongside the saved ones.
     #    - Before KataGo responds on the new game, already-saved `pack1` games appear on Frame 1!
     rec3 = parse_sgf_mainline_fast(_make_sample_sgf("NewPro1", "NewPro2", "9p", "9p", b"np"), source_key="pack2:g3")
     assert rec3 is not None
     write_records_to_sqlite(ds_dir / "pack_two.db", [rec3], pack_label="Pack Two")
     assert ds.reload_all() == 3
 
-    spans_plus, _st3, rep3 = store2.resolve_and_fill_pattern_matches(ds, rank_filter=RankFilter())
-    assert rep3.restored_games == 2
-    assert rep3.newly_scanned_games == 1  # ONLY the newly downloaded game was scanned!
+    spans_plus, _st3 = ds.search_pattern(mask_bb=mask_bb, user_black_bb=ub, user_white_bb=0, rank_filter=RankFilter())
+    assert len({sp.game.stable_id for sp in spans_plus}) == 3
 
     # Hold KataGo responses pending so we inspect Frame-1 state: saved games load first!
     held_callbacks = []
@@ -214,11 +225,49 @@ def test_save_state_umbrella_across_sort_orders_missing_packs_and_new_downloads(
     assert {mg.game.stable_id for mg in snap_frame1.matched_games} >= {"pack1:g1", "pack1:g2"}
     sess3.close()
 
-    # 5. Simulate missing/disabled dataset pack: handled gracefully without crashing or losing save data!
+    # 5. Missing/disabled dataset pack: its games drop out of the rescan, but their evaluations stay saved
+    #    and come straight back (0 KataGo queries) once the pack is enabled again.
     ds.set_pack_enabled("pack_one", False)
-    _sp_miss, _stm, rep_miss = store2.resolve_and_fill_pattern_matches(ds, rank_filter=RankFilter())
-    assert rep_miss.missing_saved_games == 2
+    spans_miss, _stm = ds.search_pattern(mask_bb=mask_bb, user_black_bb=ub, user_white_bb=0, rank_filter=RankFilter())
+    assert {sp.game.stable_id for sp in spans_miss} == {"pack2:g3"}
     store2.close()
+
+    ds.set_pack_enabled("pack_one", True)
+    cache_again = JosekiEvalCache()
+    store3 = JosekiSaveStore.open_existing(store.path)
+    store3.attach_eval_cache(cache_again)
+    spans_back, _stb = ds.search_pattern(mask_bb=mask_bb, user_black_bb=ub, user_white_bb=0, rank_filter=RankFilter())
+    pack1_spans = [sp for sp in spans_back if sp.game.stable_id.startswith("pack1:")]
+    queries_sent["count"] = 0
+    sess4 = JosekiExplorerSession(
+        mask_bb=mask_bb,
+        pattern_spans=sort_pattern_spans(pack1_spans, sort_pro, mask_bb=mask_bb),
+        params=ExplorerParams(max_games=2, bfs_depth=0, enable_depth1_prefetch=False, max_turns_per_game=1),
+        sort_config=sort_pro,
+        eval_cache=cache_again,
+        first_player="W",
+        query_fn=mock_query_fn,
+    )
+    assert sess4.wait_idle(timeout=5.0)
+    assert queries_sent["count"] == 0
+    assert len(sess4.snapshot().matched_games) == 2
+    sess4.close()
+    store3.close()
+
+    # A save written by another format version is rejected cleanly instead of being misread.
+    old = saves_dir / "old_format.jstate"
+    conn = sqlite3.connect(str(old))
+    conn.executescript(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO meta VALUES ('schema_version', '1'), ('pattern_json', '{}');"
+    )
+    conn.close()
+    try:
+        JosekiSaveStore.open_existing(old)
+        raise AssertionError("old-format save must be rejected")
+    except SaveFormatError:
+        pass
+    old.unlink()
 
     # 6. Corrupt `.jstate` file in saves_dir never crashes `list_save_states`
     (saves_dir / "broken.jstate").write_bytes(b"not a valid sqlite database")

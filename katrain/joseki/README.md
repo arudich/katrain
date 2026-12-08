@@ -49,7 +49,10 @@
 ### Continuous Save States (`Saves...` / `~/.katrain/joseki_saves/*.jstate`)
 - When you define a filter pattern and click **`Find Matches`** or **`2. Joseki Tree`** (or click **`Saves...`** on the `Sort By` bar), you can attach a **Save State** anchored to that pattern.
 - Everything computed under that filter pattern—across all `Sort By` orders, rank tweaks, `MaxLoss<=` / `Out>=` changes, `1st: White/Black`, and deeper `BFS:` runs—is **batched and saved continuously** in a compact SQLite WAL `.jstate` file without slowing down KataGo or the UI.
-- Loading a Save State trusts saved game IDs implicitly first (gracefully skipping unavailable dataset packs, and scanning only newly-downloaded games to fill in behind existing results).
+- A Save State stores only what is expensive to recompute (KataGo evaluations and hover lines, typically well under 1 MB). Pattern matches are not stored: loading a Save State re-runs the ~3 second search in the background.
+- **Save format note:** Save States written before save format 2 are invalidated. They show as unreadable in the `Saves...` list and must be re-explored.
+- A Save State is **pinned to the game packs it was explored with**, so the same games (and their saved evaluations) come back even after you download more. Use **`Include New Packs...`** in the `Saves...` popup to widen it; new packs may mean recomputing for the same filters.
+- **`Previous`** on the `Sort By` bar lists the sort orders and filters already used in the active Save State so you can switch back to ones that have saved data.
 
 ### Composable `Sort By >` Controls
 Expand **`Sort By >`** to combine normalized probability-bell weights across:
