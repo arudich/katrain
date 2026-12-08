@@ -485,6 +485,59 @@ def test_depth0_evicts_all_red_games_and_backfills_viable_games():
     sess.close()
 
 
+def test_games_rejected_at_depth0_never_reenter_after_playing_a_move():
+    mask = build_region_bb([RegionOp((0, 4, 12, 18))])
+    tf = SymmetryTransform(0, False)
+    # g0 & g1 sort first but are rejected at the Joseki Head (their nominated local moves lose 6.5pt).
+    # B16 is not nominated there, yet would lose only 0.5pt in g0 & g1 if evaluated on its own.
+    games = [_make_indexed_game(i, f"RB{i}", f"RW{i}") for i in range(4)]
+    for i, g in enumerate(games):
+        g.komi = 5.5 + i
+    spans = [MatchSpan(g, tf, 3, 5, None) for g in games]
+
+    def mock_query_fn(query, cb, _err_cb):
+        g_idx = int(round(query["komi"] - 5.5))
+        moves = query["moves"]
+        vis = int(query["maxVisits"])
+        local_sc = 6.5 if g_idx in (0, 1) else 0.3
+        if not moves:
+            cb(
+                {
+                    "id": query["id"],
+                    "rootInfo": {"scoreLead": 0.0, "visits": vis},
+                    "moveInfos": [
+                        {"move": "C17", "visits": 5, "scoreLead": local_sc, "order": 0},
+                        {"move": "D15", "visits": 4, "scoreLead": local_sc + 0.5, "order": 1},
+                    ],
+                },
+                False,
+            )
+            return
+        sc = 0.5 if moves[0][1] == "B16" else local_sc
+        cb({"id": query["id"], "rootInfo": {"scoreLead": sc, "visits": vis}, "moveInfos": []}, False)
+
+    sess = JosekiExplorerSession(
+        mask_bb=mask,
+        pattern_spans=spans,
+        params=ExplorerParams(
+            max_line_points_lost=2.0,
+            max_games=2,
+            enable_depth1_prefetch=False,
+            max_turns_per_game=1,
+        ),
+        first_player="W",
+        query_fn=mock_query_fn,
+    )
+    assert sess.wait_idle(timeout=5.0)
+    assert [mg.game.uid for mg in sess.snapshot().matched_games] == [2, 3]
+
+    assert sess.play_move((1, 15))  # W B16
+    assert sess.wait_idle(timeout=5.0)
+    # The displayed games stay; g0 & g1 must not displace them just because B16 alone is cheap there.
+    assert [mg.game.uid for mg in sess.snapshot().matched_games] == [2, 3]
+    sess.close()
+
+
 def test_dataset_pack_toggle_and_exclusive_selection(tmp_path):
     from katrain.joseki.dataset import JosekiDatasetCollection, parse_sgf_mainline_fast, write_records_to_sqlite
 

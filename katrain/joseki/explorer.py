@@ -1335,6 +1335,13 @@ class JosekiExplorerSession:
 
             return (_GAME_PASSED, root_ent, None)
 
+        # A game only belongs to a deeper line if it already belonged to the Joseki Head (Depth 0).
+        # Without this gate, games rejected at Depth 0 re-entered as soon as a move was played and,
+        # sorting higher, displaced the games the candidate's surviving-game count was computed from.
+        head_st, _head_ent, head_step = self._classify_ctx_unlocked(ctx, (), tol)
+        if head_st != _GAME_PASSED:
+            return (head_st, None, head_step)
+
         prev_ent = root_ent
         for plen in range(1, len(seq_key) + 1):
             cur_key = seq_key[:plen]

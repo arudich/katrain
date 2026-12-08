@@ -3358,9 +3358,10 @@ class DeepJosekiScreen(Screen):
             self.explorer_session.reset_line()
 
     def _apply_explorer_snapshot(self, snap: ExplorerSnapshot) -> None:
-        prev_guid: Optional[int] = None
-        if 0 <= self.selected_tree_game_idx < len(self.explorer_matched_games):
-            prev_guid = self.explorer_matched_games[self.selected_tree_game_idx].game.uid
+        # The game we want selected: one we are still waiting to reappear, else the one selected now.
+        wanted_gid: Optional[str] = self._preferred_selected_game_id
+        if not wanted_gid and 0 <= self.selected_tree_game_idx < len(self.explorer_matched_games):
+            wanted_gid = self.explorer_matched_games[self.selected_tree_game_idx].game.stable_id
 
         self.explorer_snapshot = snap
         self.explorer_first_player = snap.first_player
@@ -3386,17 +3387,17 @@ class DeepJosekiScreen(Screen):
 
         # Keep preferred saved game_id or previous unique game selected if it still passes, otherwise Game #0!
         new_idx = 0
-        if self._preferred_selected_game_id:
+        found_sel = False
+        if wanted_gid:
             for idx, mg in enumerate(self.explorer_matched_games):
-                if mg.game.stable_id == self._preferred_selected_game_id:
+                if mg.game.stable_id == wanted_gid:
                     new_idx = idx
-                    self._preferred_selected_game_id = None
+                    found_sel = True
                     break
-        elif prev_guid is not None:
-            for idx, mg in enumerate(self.explorer_matched_games):
-                if mg.game.uid == prev_guid:
-                    new_idx = idx
-                    break
+        # Right after a move is played the list only holds games whose evaluation is already cached, so
+        # the selected game can be missing for a few frames. Keep waiting for it while loading is still
+        # in progress; give up (and stay on Game #1) only once loading finishes without it.
+        self._preferred_selected_game_id = wanted_gid if (not found_sel and snap.busy) else None
         if not self.explorer_matched_games:
             self.selected_tree_game_idx = -1
             self.selected_game_turn_idx = 0
@@ -3444,6 +3445,7 @@ class DeepJosekiScreen(Screen):
         if idx != self.selected_tree_game_idx:
             self.selected_game_turn_idx = 0
         # Moving to a game always resets pre-joseki human offset back to the Joseki head!
+        self._preferred_selected_game_id = None  # an explicit choice outranks the restored selection
         self.explorer_pre_offset = 0
         self.selected_tree_game_idx = idx
         self._refresh_tree_games_rv()
