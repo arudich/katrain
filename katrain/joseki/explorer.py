@@ -106,7 +106,7 @@ class ExplorerParams:
     bfs_depth: int = 1
     bfs_local_only: bool = True  # precompute only moves inside the highlighted region
     enable_background_stabilize: bool = True
-    max_games: int = 25
+    max_games: int = 15
     max_scan_games: int = 400
     max_turns_per_game: int = 4
     max_candidates_shown: int = 7
@@ -645,6 +645,7 @@ class _EvalJob:
     is_speculative_cand: bool = False
     is_prefetch: bool = False
     is_boundary_confirm: bool = False
+    is_span_scan: bool = False  # checks one more turn of the selected game for the timeline
 
 
 _GAME_PASSED = "passed"
@@ -711,6 +712,12 @@ class JosekiExplorerSession:
         self._ordered_game_spans: List[Tuple[int, List[MatchSpan]]] = []
         self._ordered_turn_candidates: List[Tuple[BaseGameContext, float]] = []
         self._turns_by_guid: Dict[int, List[Tuple[BaseGameContext, float]]] = {}
+        # Timeline scan of the selected game: every eligible turn, checked against the line on screen.
+        self._span_ctxs: List[BaseGameContext] = []
+        self._span_order: List[int] = []
+        self._span_key: Optional[Tuple] = None
+        self._span_dirty: bool = False
+        self._shown_local_coords: List[Coord] = []
         self._game_contexts: Dict[Tuple[int, str], List[BaseGameContext]] = {}
         self._using_ai_matches: bool = bool(self._ai_matches)
 
@@ -1058,6 +1065,187 @@ class JosekiExplorerSession:
             self.cursor = 0
         self._schedule_evaluations_for_current_state()
 
+    # --- Timeline: which turns of the selected game suit the line on screen ---
+
+    MAX_SPAN_SCAN_TURNS = 160
+
+    def spans_for_game(self, guid: int) -> List[MatchSpan]:
+        with self._lock:
+            for g, spans in self._ordered_game_spans:
+                if g == guid:
+                    return list(spans)
+        return []
+
+    def set_span_focus(self, spans: Sequence[MatchSpan], focus_turn: Optional[int] = None) -> List[int]:
+        """Scan every eligible turn of one game (all `spans` share its board orientation) in the background.
+
+        Eligible turns are those inside a span where the first player of the line is to move. They are
+        checked in a coarse-to-fine order, starting with `focus_turn`, so the highlighted stretches of the
+        timeline appear across the whole game early and then sharpen. Returns the eligible turns.
+        """
+        spans = list(spans)
+        if not spans:
+            with self._cond:
+                self._span_ctxs, self._span_order, self._span_key = [], [], None
+            return []
+        game = spans[0].game
+        moves = game.decode_moves()
+        turns: List[Tuple[int, MatchSpan]] = []
+        seen: Set[int] = set()
+        for sp in sorted(spans, key=lambda x: x.start_turn):
+            for t in range(sp.start_turn, min(sp.end_turn, game.num_turns) + 1):
+                if t not in seen and _user_player_at_turn(moves, t, sp.transform.color_swap) in (
+                    None,
+                    self.first_player,
+                ):
+                    seen.add(t)
+                    turns.append((t, sp))
+        if len(turns) > self.MAX_SPAN_SCAN_TURNS:
+            step = len(turns) / float(self.MAX_SPAN_SCAN_TURNS)
+            turns = [turns[int(i * step)] for i in range(self.MAX_SPAN_SCAN_TURNS)]
+        key = (game.uid, self.first_player, tuple(t for t, _sp in turns), spans[0].transform)
+        with self._cond:
+            if key != self._span_key:
+                states = game.board_states_at_turns([t for t, _sp in turns])
+                ctxs: List[BaseGameContext] = []
+                for i, (t, sp) in enumerate(turns):
+                    gb, gw = states.get(t, (game.init_b, game.init_w))
+                    ub, uw = sp.transform.map_game_bitboards_to_user(gb, gw)
+                    ctxs.append(
+                        BaseGameContext(
+                            ctx_id=-1 - i,
+                            span=sp,
+                            turn=t,
+                            initial_player=self.first_player,
+                            board_b=ub,
+                            board_w=uw,
+                            komi=clamp_katago_komi(-game.komi if sp.transform.color_swap else game.komi),
+                            rules=BaseEngine.get_rules(game.rules),
+                        )
+                    )
+                self._span_ctxs = ctxs
+                self._span_key = key
+            n = len(self._span_ctxs)
+            # Coarse-to-fine: ends first, then repeatedly the middle of every gap.
+            order: List[int] = []
+            if n:
+                order = [0] + ([n - 1] if n > 1 else [])
+                gaps = [(0, n - 1)]
+                while gaps:
+                    nxt = []
+                    for lo, hi in gaps:
+                        if hi - lo > 1:
+                            mid = (lo + hi) // 2
+                            order.append(mid)
+                            nxt += [(lo, mid), (mid, hi)]
+                    gaps = nxt
+            if focus_turn is not None and n:
+                near = min(range(n), key=lambda i: abs(self._span_ctxs[i].turn - int(focus_turn)))
+                order = [near] + [i for i in order if i != near]
+            self._span_order = order
+            self._span_dirty = True
+            self._cond.notify_all()
+            return [c.turn for c in self._span_ctxs]
+
+    def span_for_scan_turn(self, turn: int) -> Optional[MatchSpan]:
+        with self._lock:
+            for ctx in self._span_ctxs:
+                if ctx.turn == int(turn):
+                    return ctx.span
+        return None
+
+    def span_status(self) -> Dict[int, str]:
+        """`{turn: 'ok' | 'fail' | 'pending'}` for the scanned game against the line on screen."""
+        with self._lock:
+            seq_key: SeqKey = tuple(self.full_seq[: self.cursor])
+            tol = self.params.max_line_points_lost
+            out: Dict[int, str] = {}
+            for ctx in self._span_ctxs:
+                st, _ent, _step = self._classify_ctx_unlocked(ctx, seq_key, tol)
+                out[ctx.turn] = "ok" if st == _GAME_PASSED else ("fail" if st == _GAME_FAILED else "pending")
+            return out
+
+    def _enqueue_span_jobs_unlocked(self) -> int:
+        """Queue the next evaluations the timeline scan needs, ahead of BFS precompute."""
+        if (self.engine is None and self.query_fn is None) or self._paused or not self._span_ctxs:
+            return 0
+        seq_key: SeqKey = tuple(self.full_seq[: self.cursor])
+        tol = self.params.max_line_points_lost
+        queued = (
+            {(j.board_key, j.seq_key) for j in self._pending_jobs}
+            | {(j.board_key, j.seq_key) for _t, _g, j in self._in_flight.values()}
+            | {(j.board_key, j.seq_key) for j in self._prefetch_jobs}
+            | {(j.board_key, j.seq_key) for _t, _g, j in self._prefetch_in_flight.values()}
+        )
+        room = max(0, 2 * int(self.params.max_in_flight) - sum(1 for j in self._prefetch_jobs if j.is_span_scan))
+        new_jobs: List[_EvalJob] = []
+        # The turn under the slider first: once the line holds there, evaluate the candidate moves shown
+        # on the board for that turn, so their losses appear like they do for a listed position.
+        if self._span_order and room > 0:
+            fctx = self._span_ctxs[self._span_order[0]]
+            f_st, f_ent, _f_step = self._classify_ctx_unlocked(fctx, seq_key, tol)
+            if f_st == _GAME_PASSED and f_ent is not None:
+                nxt_p = self.first_player if not seq_key else opposite_player(seq_key[-1][0])
+                for coord in self._shown_local_coords:
+                    child_key: SeqKey = (*seq_key, (nxt_p, coord))
+                    ckey = (fctx.board_key, child_key)
+                    if ckey in queued or self.eval_cache.contains(ckey):
+                        continue
+                    if replay_seq_on_board(fctx.board_b, fctx.board_w, child_key) is None:
+                        self.eval_cache.put(ckey, None)
+                        continue
+                    queued.add(ckey)
+                    new_jobs.append(
+                        _EvalJob(
+                            epoch=self._context_epoch,
+                            board_key=fctx.board_key,
+                            base_b=fctx.board_b,
+                            base_w=fctx.board_w,
+                            initial_player=fctx.initial_player,
+                            komi=fctx.komi,
+                            rules=fctx.rules,
+                            seq_key=child_key,
+                            parent_score_black=f_ent.score_lead_black,
+                            parent_cum_loss=f_ent.cumulative_loss,
+                            last_move_player=nxt_p,
+                            is_speculative_cand=True,
+                            is_prefetch=True,
+                            is_span_scan=True,
+                        )
+                    )
+        for idx in self._span_order:
+            if len(new_jobs) >= room:
+                break
+            ctx = self._span_ctxs[idx]
+            st, _ent, step = self._classify_ctx_unlocked(ctx, seq_key, tol)
+            if st != _GAME_PENDING or step is None:
+                continue
+            miss_seq, p_score_b, p_cum_loss, last_p, is_confirm = step
+            if (ctx.board_key, miss_seq) in queued:
+                continue
+            queued.add((ctx.board_key, miss_seq))
+            new_jobs.append(
+                _EvalJob(
+                    epoch=self._context_epoch,
+                    board_key=ctx.board_key,
+                    base_b=ctx.board_b,
+                    base_w=ctx.board_w,
+                    initial_player=ctx.initial_player,
+                    komi=ctx.komi,
+                    rules=ctx.rules,
+                    seq_key=miss_seq,
+                    parent_score_black=p_score_b,
+                    parent_cum_loss=p_cum_loss,
+                    last_move_player=last_p,
+                    is_prefetch=True,
+                    is_boundary_confirm=is_confirm,
+                    is_span_scan=True,
+                )
+            )
+        for job in reversed(new_jobs):
+            self._prefetch_jobs.appendleft(job)
+        return len(new_jobs)
+
     def snapshot(self) -> ExplorerSnapshot:
         with self._lock:
             return self._build_snapshot_unlocked()
@@ -1131,7 +1319,7 @@ class JosekiExplorerSession:
         turn: int,
         seq: Sequence[SeqStep],
         coord: Coord,
-        target_len: int = 10,
+        target_len: int = 12,
     ) -> None:
         """Asynchronously extend `(span, turn, seq, coord)`'s PV up to `target_len` moves (whole board)."""
         t_len = max(1, min(40, int(target_len)))
@@ -1635,6 +1823,7 @@ class JosekiExplorerSession:
                 )
 
         candidates.sort(key=lambda c: (-c.surviving_games, 0 if c.in_region else 1, c.move_gtp))
+        self._shown_local_coords = [c.coord for c in candidates if c.in_region]
 
         busy = bool(self._pending_jobs or self._in_flight)
         pf_busy = bool(self._prefetch_jobs or self._prefetch_in_flight)
@@ -1751,8 +1940,13 @@ class JosekiExplorerSession:
             else:
                 # Promote in-flight prefetch jobs that match `new_target` (or its children) into foreground `_in_flight`;
                 # cancel prefetch jobs for unchosen sibling branches so GPU threads pivot immediately!
+                self._span_dirty = True
                 for pqid, (pts, pgen, pjob) in list(self._prefetch_in_flight.items()):
-                    if len(pjob.seq_key) >= len(new_target) and pjob.seq_key[: len(new_target)] == new_target:
+                    if (
+                        not pjob.is_span_scan
+                        and len(pjob.seq_key) >= len(new_target)
+                        and pjob.seq_key[: len(new_target)] == new_target
+                    ):
                         pjob.is_prefetch = False
                         self._prefetch_in_flight.pop(pqid, None)
                         self._in_flight[pqid] = (pts, pgen, pjob)
@@ -2382,7 +2576,7 @@ class JosekiExplorerSession:
                     _qid, job, analysis, failed = self._completed_jobs.popleft()
                     if not job.is_prefetch:
                         had_fg_completions = True
-                    elif job.epoch == self._context_epoch:
+                    elif job.epoch == self._context_epoch and not job.is_span_scan:
                         self._bfs_layer_done += 1
                     if job.epoch == self._context_epoch:
                         self._apply_completed_job_unlocked(job, analysis, failed)
@@ -2427,8 +2621,12 @@ class JosekiExplorerSession:
                 all_fg_done = not self._pending_jobs and not self._in_flight and not to_dispatch
 
                 # 2. Once foreground loading bar is 100% complete, feed breadth-first BFS prefetch jobs!
-                if all_fg_done and self._effective_bfs_depth_unlocked() > 0:
-                    if not self._prefetch_jobs and had_completions:
+                if all_fg_done:
+                    # The timeline scan of the selected game runs first; BFS precompute follows it.
+                    if self._span_dirty or had_completions:
+                        self._span_dirty = False
+                        self._enqueue_span_jobs_unlocked()
+                    if self._effective_bfs_depth_unlocked() > 0 and not self._prefetch_jobs and had_completions:
                         self._enqueue_depth1_prefetch_unlocked()
                     max_pf_fly = max(1, max_fly - 2) if max_fly >= 4 else max_fly
                     while len(self._prefetch_in_flight) + len(to_dispatch) < max_pf_fly and self._prefetch_jobs:

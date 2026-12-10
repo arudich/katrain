@@ -272,6 +272,8 @@ def test_save_state_umbrella_across_sort_orders_missing_packs_and_new_downloads(
     # 6. Corrupt `.jstate` file in saves_dir never crashes `list_save_states`
     (saves_dir / "broken.jstate").write_bytes(b"not a valid sqlite database")
     summaries = list_save_states(saves_dir)
+    # every listed save reports its size on disk, readable or not
+    assert summaries and all(sm.size_bytes > 0 and sm.size_text for sm in summaries)
     assert len(summaries) == 2
     assert any(s.corrupt_error for s in summaries)
     assert any(not s.corrupt_error and s.title == "D17 Corner Study" for s in summaries)

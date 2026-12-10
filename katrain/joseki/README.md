@@ -37,14 +37,17 @@
 - **Candidate Stones:**
   - **Top number:** How many unique games in the active pool keep cumulative line loss $\le \text{MaxLoss}$ (default `2.0` points) if that move is played.
   - **Bottom number & ring color:** Exact points lost (`0.0`, `-0.4`, ...) and viability in the **currently displayed game** (`Green` $\le 0.5\text{pt}$, `Lime` $\le 1.25\text{pt}$, `Amber` $\le \text{MaxLoss}$, `Red` $> \text{MaxLoss}$ in this game).
-  - **Hover preview:** Hovering over any viable candidate previews KataGo's numbered continuation (`Hover:` default `10` moves, including extensions/tenukis outside the box) for the displayed game.
+  - **Hover preview:** Hovering over any viable candidate previews KataGo's numbered continuation (`Hover:` default `12` moves, including extensions/tenukis outside the box) for the displayed game.
+  - **Collapsible panels:** Click the `Sort By` or `Joseki Line Explorer` header to fold that panel away; the header then shows a one-line summary of its settings. The progress bars stay visible.
   - **Outside-box follow-ups (`Out>= 5`):** Follow-up moves that leave your initial highlight box are automatically included whenever they work in at least `Out>=` unique games.
   - **Configurable `BFS:` Precompute Depth (default `1`):** Once the foreground loading bar completes, Breadth-First Search precomputes viable continuations rooted at the line currently on screen (`0` skips precompute; `1` precomputes immediate next moves & replies; `2+` runs deeper layer-by-layer BFS in the background and streams results into your Save State).
 - **Keyboard Navigation:**
-  - **`Up` / `Down`:** Step through matching human games (with dynamic backfill from the full sorted pool as variations narrow).
-  - **`Left` / `Right`:** Step one move back or forward within the game on screen: unplace or re-place joseki stones, and before the joseki start, walk through the game moves that led up to it.
-  - **`Space`:** Jump to the next sampled position in the same game. Up to four positions are sampled, evenly spaced, from the stretch of the game where the pattern fits; they are examples, not the best moments, and other turns may suit the move just as well.
-- **Handoff to Analysis Mode:** Click **`Analysis`** (or **`Open in Analysis`**) at any time to send the exact displayed game & joseki variation into KaTrain's main Analysis panel (`Play` preserves your active Play game untouched).
+  - **`Up` / `Down` (Select Game):** Step through matching human games (with dynamic backfill from the full sorted pool as variations narrow).
+  - **`Left` / `Right` (Joseki Moves):** Take back or re-place the joseki moves you have played. These keys act on the joseki line only; they never walk through the game itself.
+  - **`W` / `S` (Game Moves):** Step one turn forward (`W`) or back (`S`) through the game on screen, every turn.
+  - **Timeline under the board:** a bar over every turn of the game on screen. Click or drag it to move through the game. As the engine checks them, turns where the current joseki line works are yellow, turns where it fails are dark red, and turns still being checked are grey; turns outside the stretch where the pattern fits are unmarked. On a turn where the line can be applied it is shown there with its candidate moves; elsewhere the plain game position is shown. The `?` icon beside the bar explains the colours on hover; the bar itself has no hover text.
+  - **`A` / `D` (Viable Turns):** Jump to the previous / next turn of the game where the line works (the yellow parts of the timeline). Hold `W`, `S`, `A` or `D` to keep stepping: after a quarter of a second it repeats quickly, at the same pace for all four keys.
+- **Handoff to Analysis Mode:** Click **`Analysis`** at any time to send the exact displayed game & joseki variation into KaTrain's main Analysis panel (`Play` preserves your active Play game untouched).
 
 ### Continuous Save States (`Saves...` / `~/.katrain/joseki_saves/*.jstate`)
 - When you define a filter pattern and click **`Find Matches`** or **`2. Joseki Tree`** (or click **`Saves...`** on the `Sort By` bar), you can attach a **Save State** anchored to that pattern.
@@ -52,6 +55,7 @@
 - A Save State stores only what is expensive to recompute (KataGo evaluations and hover lines, typically well under 1 MB). Pattern matches are not stored: loading a Save State re-runs the ~3 second search in the background.
 - **Save format note:** Save States written before save format 2 are invalidated. They show as unreadable in the `Saves...` list and must be re-explored.
 - A Save State is **pinned to the game packs it was explored with**, so the same games (and their saved evaluations) come back even after you download more. Use **`Include New Packs...`** in the `Saves...` popup to widen it; new packs may mean recomputing for the same filters.
+- The **`Saves...`** list shows each save's size on disk next to its pattern, evaluation count and last update.
 - **`Previous`** on the `Sort By` bar lists the sort orders and filters already used in the active Save State so you can switch back to ones that have saved data.
 
 ### Composable `Sort By >` Controls

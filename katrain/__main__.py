@@ -914,6 +914,8 @@ class KaTrainGui(Screen, KaTrainBase):
                     self(*shortcut)
 
     def _on_keyboard_up(self, _keyboard, keycode):
+        if self.is_deep_joseki_active and getattr(self, "deep_joseki_screen", None) is not None:
+            self.deep_joseki_screen.on_key_up(keycode)
         if keycode[1] in ["alt", "tab"]:
             Clock.schedule_once(lambda *_args: self._single_key_action(keycode), 0.05)
 

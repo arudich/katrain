@@ -104,7 +104,7 @@ class JosekiBoardWidget(Widget):
         self.explorer_current_game_losses: Dict[Coord, Optional[Tuple[float, float]]] = {}
         self.explorer_current_game_details: Dict[Coord, Optional[CandidateGameDetail]] = {}
         self.explorer_max_loss: float = 2.0
-        self.explorer_hover_pv_len: int = 10
+        self.explorer_hover_pv_len: int = 12
 
         # Cached textures (loaded lazily when GL context exists)
         self._textures_loaded = False
@@ -269,7 +269,7 @@ class JosekiBoardWidget(Widget):
         current_game_losses: Optional[Dict[Coord, Optional[Tuple[float, float]]]] = None,
         current_game_details: Optional[Dict[Coord, Optional[CandidateGameDetail]]] = None,
         max_loss: float = 2.0,
-        hover_pv_len: int = 10,
+        hover_pv_len: int = 12,
     ) -> None:
         """Display a downloaded human game at `turn` with `seq` played out and game-count `candidates`."""
         self.variation_node = None
@@ -365,6 +365,12 @@ class JosekiBoardWidget(Widget):
         extra_y = round((h - self._board_px) / 2.0, 4)
         self._origin_x = round(float(self.x) + extra_x + math.floor(1.5 * grid_sz + 0.5), 4)
         self._origin_y = round(float(self.y) + extra_y + math.floor(1.5 * grid_sz + 0.5), 4)
+
+    def drawn_board_rect(self) -> Tuple[float, float, float]:
+        """`(x, y, side)` of the wooden board as drawn, which is a square centred inside this widget."""
+        self._update_geometry()
+        step = self._grid_step
+        return (self._origin_x - 1.5 * step, self._origin_y - 1.5 * step, self._board_px)
 
     def _grid_to_px(self, gx: float, gy: float) -> Tuple[float, float]:
         return (self._origin_x + gx * self._grid_step, self._origin_y + gy * self._grid_step)

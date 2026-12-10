@@ -7,12 +7,13 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from kivy.clock import Clock
 from kivy.lang import Builder
 from kivy.metrics import dp, sp
 from kivy.properties import BooleanProperty, NumericProperty, ObjectProperty, StringProperty
+from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.popup import Popup
 from kivy.uix.recycleview.views import RecycleDataViewBehavior
@@ -80,6 +81,123 @@ class JosekiProgressBar(Widget):
     tooltip_text = StringProperty("")
 
 
+class JosekiBarRow(AnchorLayout):
+    """One of the rows that take turns in the bar above the board (pattern tools / keys over a game).
+
+    Only one is shown at a time, and the hidden one still lies over the same stretch of the bar. Kivy
+    keeps delivering clicks to hidden and disabled widgets, so a hidden row would swallow clicks meant
+    for the visible one (this is what stopped `Clear Box` from working). A hidden row ignores touches.
+    """
+
+    def on_touch_down(self, touch):
+        return False if self.opacity <= 0 else super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        return False if self.opacity <= 0 else super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        return False if self.opacity <= 0 else super().on_touch_up(touch)
+
+
+class JosekiTimeline(Widget):
+    """Clickable, draggable bar over every turn of the game on screen.
+
+    The handle marks the turn being shown. Turns where the current joseki line has been checked are
+    coloured as results arrive: bright where the line works, dark red where it does not, grey while
+    still being checked. Turns outside the stretch where the pattern fits are left dark.
+    """
+
+    total_turns = NumericProperty(1)
+    value = NumericProperty(0)
+    tooltip_text = StringProperty("")
+
+    __events__ = ("on_seek",)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.turn_status: Dict[int, str] = {}
+        self._redraw = Clock.create_trigger(self._draw, -1)
+        self.bind(pos=self._redraw, size=self._redraw, total_turns=self._redraw, value=self._redraw)
+
+    def on_seek(self, _turn: int) -> None:
+        pass
+
+    def set_status(self, status: Dict[int, str]) -> None:
+        if status != self.turn_status:
+            self.turn_status = dict(status)
+            self._redraw()
+
+    def _bar(self) -> Tuple[float, float, float, float]:
+        pad = dp(7)
+        h = dp(12)
+        return (self.x + pad, self.center_y - h / 2, max(1.0, self.width - 2 * pad), h)
+
+    def _x_for(self, turn: float) -> float:
+        bx, _by, bw_, _bh = self._bar()
+        return bx + bw_ * max(0.0, min(1.0, turn / max(1.0, float(self.total_turns))))
+
+    def turn_at(self, x: float) -> int:
+        bx, _by, bw_, _bh = self._bar()
+        frac = max(0.0, min(1.0, (x - bx) / bw_))
+        return int(round(frac * max(1.0, float(self.total_turns))))
+
+    def _draw(self, *_args) -> None:
+        from kivy.graphics import Color, Line, Rectangle, RoundedRectangle
+
+        self.canvas.clear()
+        if self.width <= 2 or self.opacity <= 0:
+            return
+        bx, by, bw_, bh = self._bar()
+        colours = {
+            "ok": Theme.PLAY_ANALYZE_TAB_COLOR,
+            "fail": [0.45, 0.17, 0.17, 1],
+            "pending": [0.42, 0.45, 0.5, 1],
+        }
+        with self.canvas:
+            Color(*Theme.BACKGROUND_COLOR)
+            RoundedRectangle(pos=(bx, by), size=(bw_, bh), radius=[dp(3)])
+            # Each checked turn also covers the opponent's reply turn after it, so stretches read as solid.
+            for turn in sorted(self.turn_status):
+                x0 = self._x_for(turn - 0.5)
+                x1 = self._x_for(turn + 1.5)
+                Color(*colours.get(self.turn_status[turn], colours["pending"]))
+                Rectangle(pos=(x0, by), size=(max(1.0, x1 - x0), bh))
+            Color(*Theme.BUTTON_BORDER_COLOR)
+            Line(rounded_rectangle=(bx, by, bw_, bh, dp(3)), width=1)
+            hx = self._x_for(self.value)
+            Color(*Theme.BOX_BACKGROUND_COLOR)
+            RoundedRectangle(pos=(hx - dp(4.5), by - dp(4.5)), size=(dp(9), bh + dp(9)), radius=[dp(3)])
+            Color(*Theme.TEXT_COLOR)
+            RoundedRectangle(pos=(hx - dp(3), by - dp(3)), size=(dp(6), bh + dp(6)), radius=[dp(2)])
+
+    def _seek(self, touch) -> None:
+        turn = self.turn_at(touch.x)
+        if turn != int(self.value):
+            self.value = turn
+        self.dispatch("on_seek", turn)
+
+    def on_touch_down(self, touch):
+        if self.disabled or self.opacity <= 0 or not self.collide_point(*touch.pos):
+            return False
+        if getattr(touch, "is_mouse_scrolling", False):
+            return False
+        touch.grab(self)
+        self._seek(touch)
+        return True
+
+    def on_touch_move(self, touch):
+        if touch.grab_current is self:
+            self._seek(touch)
+            return True
+        return False
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            return True
+        return False
+
+
 class JosekiMatchRow(RecycleDataViewBehavior, LeftButtonBehavior, BGBoxLayout):
     """Virtualized row in the matched-games, AI-matches, or variation-tree RecycleViews."""
 
@@ -140,21 +258,23 @@ _JOSEKI_KV = """
     active_background_color: Theme.PLAY_ANALYZE_TAB_COLOR
     text_color: Theme.BOX_BACKGROUND_COLOR if self.state == 'down' else Theme.TEXT_COLOR
 
+# `ks` is a size multiplier: the keys shown above a game grow to fill the bar.
 <JosekiKeyCap@Widget>:
     dx: -1
     dy: 0
+    ks: 1
     size_hint: None, None
-    size: dp(24), dp(20)
+    size: dp(24) * self.ks, dp(20) * self.ks
     pos_hint: {'center_y': 0.5}
     canvas.after:
         Color:
             rgba: Theme.TEXT_COLOR
         Line:
-            points: [self.center_x - self.dx * dp(6), self.center_y - self.dy * dp(5), self.center_x + self.dx * dp(6), self.center_y + self.dy * dp(5)]
-            width: dp(1.1)
+            points: [self.center_x - self.dx * dp(6) * self.ks, self.center_y - self.dy * dp(5) * self.ks, self.center_x + self.dx * dp(6) * self.ks, self.center_y + self.dy * dp(5) * self.ks]
+            width: dp(1.1) * max(1, self.ks * 0.9)
         Line:
-            points: [self.center_x + self.dx * dp(1.5) - self.dy * dp(4.5), self.center_y + self.dy * dp(0.5) + self.dx * dp(4.5), self.center_x + self.dx * dp(6), self.center_y + self.dy * dp(5), self.center_x + self.dx * dp(1.5) + self.dy * dp(4.5), self.center_y + self.dy * dp(0.5) - self.dx * dp(4.5)]
-            width: dp(1.1)
+            points: [self.center_x + self.dx * dp(1.5) * self.ks - self.dy * dp(4.5) * self.ks, self.center_y + self.dy * dp(0.5) * self.ks + self.dx * dp(4.5) * self.ks, self.center_x + self.dx * dp(6) * self.ks, self.center_y + self.dy * dp(5) * self.ks, self.center_x + self.dx * dp(1.5) * self.ks + self.dy * dp(4.5) * self.ks, self.center_y + self.dy * dp(0.5) * self.ks - self.dx * dp(4.5) * self.ks]
+            width: dp(1.1) * max(1, self.ks * 0.9)
     canvas.before:
         Color:
             rgba: Theme.BOX_BACKGROUND_COLOR
@@ -170,10 +290,11 @@ _JOSEKI_KV = """
 
 <JosekiTextKeyCap@Label>:
     tooltip_text: ''
+    ks: 1
     size_hint: None, None
-    size: dp(46), dp(20)
+    size: dp(46) * self.ks, dp(20) * self.ks
     pos_hint: {'center_y': 0.5}
-    font_size: sp(11)
+    font_size: sp(11) * self.ks
     color: Theme.TEXT_COLOR
     canvas.before:
         Color:
@@ -209,8 +330,9 @@ _JOSEKI_KV = """
     valign: 'middle'
 
 <JosekiKeyDivider@Widget>:
+    ks: 1
     size_hint: None, None
-    size: dp(11), dp(22)
+    size: dp(11) * self.ks, dp(22) * self.ks
     pos_hint: {'center_y': 0.5}
     canvas:
         Color:
@@ -221,9 +343,10 @@ _JOSEKI_KV = """
 
 <JosekiKeyHint@Label>:
     tooltip_text: ''
+    ks: 1
     size_hint_x: None
     width: self.texture_size[0]
-    font_size: sp(11.5)
+    font_size: sp(11.5) * self.ks
     color: Theme.MENU_ITEM_SHORTCUT_COLOR
 
 <JosekiStageTabButton@SizedRectangleButton>:
@@ -377,164 +500,227 @@ _JOSEKI_KV = """
                     size_hint: None, 1
                     on_release: root.open_nav_drawer()
 
-                # Pattern Setup Tools (shown when not previewing a game)
-                BoxLayout:
-                    orientation: 'horizontal'
+                # Pattern Setup Tools (shown when not previewing a game): tools on the left, undo / redo on the
+                # right, in a row as wide as the key row over a game, centred over the board and sized from it.
+                JosekiBarRow:
+                    anchor_x: 'center'
+                    anchor_y: 'center'
                     size_hint_x: 1 if not board_widget.preview_active else EPSILON
                     opacity: 1 if not board_widget.preview_active else 0
                     disabled: board_widget.preview_active
-                    spacing: dp(4)
-                    JosekiToolButton:
-                        id: tool_play
-                        text: root.play_tool_label
-                        height: dp(28)
-                        padding_x: dp(7)
-                        _font_size: sp(11.5)
-                        pos_hint: {'center_y': 0.5}
-                        state: 'down'
-                        on_state: if self.state == 'down': root.set_tool('play')
-                    JosekiToolButton:
-                        id: tool_black
-                        text: i18n._('deepjoseki:tool:black')
-                        height: dp(28)
-                        padding_x: dp(7)
-                        _font_size: sp(11.5)
-                        pos_hint: {'center_y': 0.5}
-                        on_state: if self.state == 'down': root.set_tool('black')
-                    JosekiToolButton:
-                        id: tool_white
-                        text: i18n._('deepjoseki:tool:white')
-                        height: dp(28)
-                        padding_x: dp(7)
-                        _font_size: sp(11.5)
-                        pos_hint: {'center_y': 0.5}
-                        on_state: if self.state == 'down': root.set_tool('white')
-                    JosekiToolButton:
-                        id: tool_region_add
-                        text: i18n._('deepjoseki:tool:box_add')
-                        height: dp(28)
-                        padding_x: dp(7)
-                        _font_size: sp(11.5)
-                        pos_hint: {'center_y': 0.5}
-                        on_state: if self.state == 'down': root.set_tool('region_add')
-                    JosekiToolButton:
-                        id: tool_region_sub
-                        text: i18n._('deepjoseki:tool:box_sub')
-                        height: dp(28)
-                        padding_x: dp(7)
-                        _font_size: sp(11.5)
-                        pos_hint: {'center_y': 0.5}
-                        on_state: if self.state == 'down': root.set_tool('region_sub')
-                    JosekiActionButton:
-                        text: i18n._('deepjoseki:btn:clear_stones')
-                        height: dp(27)
-                        padding_x: dp(7)
-                        _font_size: sp(11)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: board_widget.clear_stones()
-                    JosekiActionButton:
-                        text: i18n._('deepjoseki:btn:clear_region')
-                        height: dp(27)
-                        padding_x: dp(7)
-                        _font_size: sp(11)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: board_widget.clear_region()
-                    Widget:
-                        size_hint_x: 1
-                    # Key: the arrow keys undo / redo stones and highlight boxes
-                    JosekiKeyCap:
-                        dx: -1
-                        on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.undo()
-                    JosekiKeyHint:
-                        text: 'Undo'
-                        on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.undo()
-                    JosekiKeyDivider:
-                    JosekiKeyCap:
-                        dx: 1
-                        on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.redo()
-                    JosekiKeyHint:
-                        text: 'Redo'
-                        on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.redo()
+                    BoxLayout:
+                        id: tool_row
+                        orientation: 'horizontal'
+                        size_hint: None, 1
+                        width: root.tool_row_width
+                        spacing: dp(4) * root.tool_scale
+                        JosekiToolButton:
+                            id: tool_play
+                            text: root.play_tool_label
+                            height: dp(28) * root.tool_scale
+                            base_pad: dp(7)
+                            base_font: sp(11.5)
+                            padding_x: self.base_pad * root.tool_scale
+                            _font_size: self.base_font * root.tool_scale
+                            pos_hint: {'center_y': 0.5}
+                            state: 'down'
+                            on_state: if self.state == 'down': root.set_tool('play')
+                        JosekiToolButton:
+                            id: tool_black
+                            text: i18n._('deepjoseki:tool:black')
+                            height: dp(28) * root.tool_scale
+                            base_pad: dp(7)
+                            base_font: sp(11.5)
+                            padding_x: self.base_pad * root.tool_scale
+                            _font_size: self.base_font * root.tool_scale
+                            pos_hint: {'center_y': 0.5}
+                            on_state: if self.state == 'down': root.set_tool('black')
+                        JosekiToolButton:
+                            id: tool_white
+                            text: i18n._('deepjoseki:tool:white')
+                            height: dp(28) * root.tool_scale
+                            base_pad: dp(7)
+                            base_font: sp(11.5)
+                            padding_x: self.base_pad * root.tool_scale
+                            _font_size: self.base_font * root.tool_scale
+                            pos_hint: {'center_y': 0.5}
+                            on_state: if self.state == 'down': root.set_tool('white')
+                        JosekiToolButton:
+                            id: tool_region_add
+                            text: i18n._('deepjoseki:tool:box_add')
+                            height: dp(28) * root.tool_scale
+                            base_pad: dp(7)
+                            base_font: sp(11.5)
+                            padding_x: self.base_pad * root.tool_scale
+                            _font_size: self.base_font * root.tool_scale
+                            pos_hint: {'center_y': 0.5}
+                            on_state: if self.state == 'down': root.set_tool('region_add')
+                        JosekiToolButton:
+                            id: tool_region_sub
+                            text: i18n._('deepjoseki:tool:box_sub')
+                            height: dp(28) * root.tool_scale
+                            base_pad: dp(7)
+                            base_font: sp(11.5)
+                            padding_x: self.base_pad * root.tool_scale
+                            _font_size: self.base_font * root.tool_scale
+                            pos_hint: {'center_y': 0.5}
+                            on_state: if self.state == 'down': root.set_tool('region_sub')
+                        JosekiActionButton:
+                            text: i18n._('deepjoseki:btn:clear_stones')
+                            height: dp(27) * root.tool_scale
+                            base_pad: dp(7)
+                            base_font: sp(11)
+                            padding_x: self.base_pad * root.tool_scale
+                            _font_size: self.base_font * root.tool_scale
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: board_widget.clear_stones()
+                        JosekiActionButton:
+                            text: i18n._('deepjoseki:btn:clear_region')
+                            height: dp(27) * root.tool_scale
+                            base_pad: dp(7)
+                            base_font: sp(11)
+                            padding_x: self.base_pad * root.tool_scale
+                            _font_size: self.base_font * root.tool_scale
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: board_widget.clear_region()
+                        Widget:
+                            size_hint_x: 1
+                        # Key: the arrow keys undo / redo stones and highlight boxes
+                        JosekiKeyCap:
+                            ks: root.tool_scale
+                            dx: -1
+                            on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.undo()
+                        JosekiKeyHint:
+                            ks: root.tool_scale
+                            text: 'Undo'
+                            on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.undo()
+                        JosekiKeyDivider:
+                            ks: root.tool_scale
+                        JosekiKeyCap:
+                            ks: root.tool_scale
+                            dx: 1
+                            on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.redo()
+                        JosekiKeyHint:
+                            ks: root.tool_scale
+                            text: 'Redo'
+                            on_touch_down: if self.collide_point(*args[1].pos) and not board_widget.preview_active: board_widget.redo()
 
-                # Match Preview Banner (shown when inspecting a matched game)
-                BoxLayout:
-                    orientation: 'horizontal'
+                # Shown over a game. Joseki Tree: the keys, centred over the board. Filter view: `Edit Pattern`
+                # at the board's left edge and the keys at its right edge, like the pattern tools row.
+                JosekiBarRow:
+                    anchor_x: 'center'
+                    anchor_y: 'center'
                     size_hint_x: 1 if board_widget.preview_active else EPSILON
                     opacity: 1 if board_widget.preview_active else 0
                     disabled: not board_widget.preview_active
-                    spacing: dp(6)
-                    Label:
-                        text: root.preview_banner_text
-                        font_size: sp(12.5)
-                        bold: True
-                        color: Theme.PLAY_ANALYZE_TAB_COLOR
-                        size_hint_x: 1
-                        text_size: self.size
-                        halign: 'left'
-                        valign: 'middle'
-                        shorten: True
-                        shorten_from: 'right'
-                    # Key: arrow keys step moves and games; Space cycles the sampled positions of the same game
-                    JosekiKeyCap:
-                        dx: -1
-                        on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('left')
-                    JosekiKeyCap:
-                        dx: 1
-                        on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('right')
-                    JosekiKeyHint:
-                        text: 'Move'
-                    JosekiKeyDivider:
-                    JosekiKeyCap:
-                        dx: 0
-                        dy: 1
-                        on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('up')
-                    JosekiKeyCap:
-                        dx: 0
-                        dy: -1
-                        on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('down')
-                    JosekiKeyHint:
-                        text: 'Game'
-                    JosekiKeyDivider:
-                        width: dp(11) if board_widget.explorer_mode else 0
-                        opacity: 1 if board_widget.explorer_mode else 0
-                    JosekiTextKeyCap:
-                        text: 'Space'
-                        tooltip_text: 'Jump to another sampled position in this game. Up to four positions are sampled from the stretch of the game where your pattern fits, evenly spaced. They are examples, not the best moments: other turns in the game may suit the move just as well.' if board_widget.explorer_mode else ''
-                        width: dp(46) if board_widget.explorer_mode else 0
-                        opacity: (1 if root.explorer_has_multi_turns else 0.4) if board_widget.explorer_mode else 0
-                        on_touch_down: if self.collide_point(*args[1].pos) and board_widget.explorer_mode: root.press_nav_key('spacebar')
-                    JosekiKeyHint:
-                        text: root.explorer_moment_hint if board_widget.explorer_mode else ''
-                        tooltip_text: 'Jump to another sampled position in this game. Up to four positions are sampled from the stretch of the game where your pattern fits, evenly spaced. They are examples, not the best moments: other turns in the game may suit the move just as well.' if board_widget.explorer_mode else ''
-                        opacity: (1 if root.explorer_has_multi_turns else 0.4) if board_widget.explorer_mode else 0
-                    JosekiKeyDivider:
-                        width: dp(11) if board_widget.explorer_mode else 0
-                        opacity: 1 if board_widget.explorer_mode else 0
-                    JosekiActionButton:
-                        text: 'Reset Joseki'
-                        tooltip_text: 'Clear the joseki moves you have played and return to the starting position.'
-                        height: dp(28)
-                        pos_hint: {'center_y': 0.5}
-                        width: self.label.texture_size[0] if board_widget.explorer_mode else 0
-                        opacity: 1 if board_widget.explorer_mode else 0
-                        disabled: not board_widget.explorer_mode
-                        on_left_release: root.explorer_reset_line()
-                    JosekiActionButton:
-                        text: i18n._('deepjoseki:btn:open_in_analysis')
-                        height: dp(28)
-                        pos_hint: {'center_y': 0.5}
-                        width: 0 if board_widget.explorer_mode else self.label.texture_size[0]
-                        opacity: 0 if board_widget.explorer_mode else 1
-                        disabled: board_widget.explorer_mode or not board_widget.preview_active
-                        on_left_release: root.open_preview_in_main_analysis()
-                    JosekiActionButton:
-                        text: i18n._('deepjoseki:btn:edit_pattern')
-                        height: dp(28)
-                        pos_hint: {'center_y': 0.5}
-                        width: 0 if board_widget.explorer_mode else self.label.texture_size[0]
-                        opacity: 0 if board_widget.explorer_mode else 1
-                        disabled: board_widget.explorer_mode or not board_widget.preview_active
-                        on_left_release: board_widget.exit_preview()
+                    BoxLayout:
+                        id: key_row
+                        orientation: 'horizontal'
+                        size_hint: None, 1
+                        width: self.minimum_width if board_widget.explorer_mode else root.tool_row_width
+                        spacing: dp(4) * root.key_scale
+                        JosekiActionButton:
+                            text: i18n._('deepjoseki:btn:edit_pattern')
+                            height: dp(27) * root.key_scale
+                            _font_size: sp(12) * root.key_scale
+                            padding_x: dp(11) * root.key_scale
+                            pos_hint: {'center_y': 0.5}
+                            width: 0 if board_widget.explorer_mode else self.label.texture_size[0]
+                            opacity: 0 if board_widget.explorer_mode else 1
+                            disabled: board_widget.explorer_mode or not board_widget.preview_active
+                            on_left_release: board_widget.exit_preview()
+                        # Pushes the keys to the right edge in the filter view; takes no room in the Joseki Tree.
+                        Widget:
+                            size_hint_x: EPSILON if board_widget.explorer_mode else 1
+                        # Keys. Joseki Tree: Left/Right = joseki moves, W/S = game moves, A/D = viable turns, Up/Down = game.
+                        # Filter view (game preview): Left/Right = game moves, Up/Down = game.
+                        JosekiKeyCap:
+                            ks: root.key_scale
+                            dx: -1
+                            dy: 0
+                            on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('left')
+                        JosekiKeyCap:
+                            ks: root.key_scale
+                            dx: 1
+                            dy: 0
+                            on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('right')
+                        JosekiKeyHint:
+                            ks: root.key_scale
+                            text: 'Joseki Moves' if board_widget.explorer_mode else 'Game Moves'
+                        # Joseki Tree only: W / S and A / D. Grouped so that, when hidden, they leave one gap
+                        # in the row instead of one per key.
+                        BoxLayout:
+                            id: explorer_keys
+                            orientation: 'horizontal'
+                            size_hint_x: None
+                            width: self.minimum_width if board_widget.explorer_mode else 0
+                            opacity: 1 if board_widget.explorer_mode else 0
+                            spacing: dp(4) * root.key_scale
+                            JosekiKeyDivider:
+                                ks: root.key_scale
+                                width: dp(11) * self.ks if board_widget.explorer_mode else 0
+                                opacity: 1 if board_widget.explorer_mode else 0
+                            JosekiTextKeyCap:
+                                ks: root.key_scale
+                                text: 'W'
+                                tooltip_text: 'Step one turn forward / back through the game on screen.\\nW = forward, S = back.' if board_widget.explorer_mode else ''
+                                width: dp(22) * self.ks if board_widget.explorer_mode else 0
+                                opacity: 1 if board_widget.explorer_mode else 0
+                                on_touch_down: if self.collide_point(*args[1].pos) and board_widget.explorer_mode: root.explorer_step_game_turn(1)
+                            JosekiTextKeyCap:
+                                ks: root.key_scale
+                                text: 'S'
+                                tooltip_text: 'Step one turn forward / back through the game on screen.\\nW = forward, S = back.' if board_widget.explorer_mode else ''
+                                width: dp(22) * self.ks if board_widget.explorer_mode else 0
+                                opacity: 1 if board_widget.explorer_mode else 0
+                                on_touch_down: if self.collide_point(*args[1].pos) and board_widget.explorer_mode: root.explorer_step_game_turn(-1)
+                            JosekiKeyHint:
+                                ks: root.key_scale
+                                text: 'Game Moves' if board_widget.explorer_mode else ''
+                                tooltip_text: 'Step one turn forward / back through the game on screen.\\nW = forward, S = back.' if board_widget.explorer_mode else ''
+                                opacity: 1 if board_widget.explorer_mode else 0
+                            JosekiKeyDivider:
+                                ks: root.key_scale
+                                width: dp(11) * self.ks if board_widget.explorer_mode else 0
+                                opacity: 1 if board_widget.explorer_mode else 0
+                            JosekiTextKeyCap:
+                                ks: root.key_scale
+                                text: 'A'
+                                tooltip_text: 'Jump to the previous / next turn of this game where the joseki line works.\\nThese are the yellow parts of the bar under the board.\\nHold the key to keep stepping.' if board_widget.explorer_mode else ''
+                                width: dp(22) * self.ks if board_widget.explorer_mode else 0
+                                opacity: 1 if board_widget.explorer_mode else 0
+                                on_touch_down: if self.collide_point(*args[1].pos) and board_widget.explorer_mode: root.explorer_step_viable_turn(-1)
+                            JosekiTextKeyCap:
+                                ks: root.key_scale
+                                text: 'D'
+                                tooltip_text: 'Jump to the previous / next turn of this game where the joseki line works.\\nThese are the yellow parts of the bar under the board.\\nHold the key to keep stepping.' if board_widget.explorer_mode else ''
+                                width: dp(22) * self.ks if board_widget.explorer_mode else 0
+                                opacity: 1 if board_widget.explorer_mode else 0
+                                on_touch_down: if self.collide_point(*args[1].pos) and board_widget.explorer_mode: root.explorer_step_viable_turn(1)
+                            JosekiKeyHint:
+                                ks: root.key_scale
+                                text: 'Viable Turns' if board_widget.explorer_mode else ''
+                                tooltip_text: 'Jump to the previous / next turn of this game where the joseki line works.\\nThese are the yellow parts of the bar under the board.\\nHold the key to keep stepping.' if board_widget.explorer_mode else ''
+                                opacity: 1 if board_widget.explorer_mode else 0
+                        JosekiKeyDivider:
+                            ks: root.key_scale
+                        JosekiKeyCap:
+                            ks: root.key_scale
+                            dx: 0
+                            dy: 1
+                            on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('up')
+                        JosekiKeyCap:
+                            ks: root.key_scale
+                            dx: 0
+                            dy: -1
+                            on_touch_down: if self.collide_point(*args[1].pos) and board_widget.preview_active: root.press_nav_key('down')
+                        JosekiKeyHint:
+                            ks: root.key_scale
+                            text: 'Select Game'
+                # Balances the menu button on the left so the row sits over the middle of the board.
+                Widget:
+                    size_hint_x: None
+                    width: root.key_balance_width if board_widget.preview_active else root.tool_balance_width
 
             # Goban: exact same bounding box & grid coordinates as `BadukPanWidget`
             JosekiBoardWidget:
@@ -545,120 +731,172 @@ _JOSEKI_KV = """
             # Bottom Bar: exact same height formula as `BadukPanControls` in gui.kv
             BoxLayout:
                 id: joseki_bottom_controls
-                orientation: 'horizontal'
+                orientation: 'vertical'
                 size_hint_y: None
-                height: 1 if (root.katrain and root.katrain.zen > 0) else max(sp(Theme.CONTROLS_PANEL_MIN_HEIGHT), min(sp(Theme.CONTROLS_PANEL_MAX_HEIGHT), self.width / Theme.CONTROLS_PANEL_ASPECT_RATIO))
+                # Taller by the room kept for the game title under the board.
+                height: 1 if (root.katrain and root.katrain.zen > 0) else max(sp(Theme.CONTROLS_PANEL_MIN_HEIGHT), min(sp(Theme.CONTROLS_PANEL_MAX_HEIGHT), self.width / Theme.CONTROLS_PANEL_ASPECT_RATIO)) + title_room_below.height
                 opacity: 0 if (root.katrain and root.katrain.zen > 0) else 1
                 padding: [CP_PADDING * 1.5, 0, CP_PADDING * 1.5, 0]
-                spacing: dp(8)
 
-                # Persistent Highlighter Opacity Control (defaults to Light 45% in Joseki Tree)
-                BoxLayout:
-                    orientation: 'horizontal'
-                    size_hint_x: None
-                    width: dp(310)
-                    spacing: dp(4)
-                    JosekiParamLabel:
-                        text: 'Highlight:'
-                        size_hint_x: None
-                        width: dp(58)
-                    JosekiChoiceChip:
-                        text: 'Off'
-                        is_active: root.highlight_opacity_val <= 0.02
-                        height: dp(22)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: root.set_highlight_opacity(0.0)
-                    JosekiChoiceChip:
-                        text: 'Light'
-                        is_active: 0.02 < root.highlight_opacity_val <= 0.65
-                        height: dp(22)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: root.set_highlight_opacity(0.45)
-                    JosekiChoiceChip:
-                        text: 'Normal'
-                        is_active: root.highlight_opacity_val >= 0.85
-                        height: dp(22)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: root.set_highlight_opacity(1.0)
-                    Slider:
-                        min: 0.0
-                        max: 1.0
-                        step: 0.01
-                        value: root.highlight_opacity_val
-                        cursor_size: dp(14), dp(14)
-                        size_hint_x: 1
-                        on_value: root.on_highlight_slider_changed(self.value)
-                    JosekiParamLabel:
-                        text: f"{int(round(root.highlight_opacity_val * 100))}%"
-                        size_hint_x: None
-                        width: dp(34)
+                Widget:
+                    id: title_room_below
+                    size_hint_y: None
+                    height: root.title_room_px if board_widget.preview_active else 0
 
-                # Preview Turn Stepper / Explorer Hint
-                Label:
-                    text: root.explorer_board_hint if board_widget.explorer_mode else (root.board_footer_hint if not board_widget.preview_active else '')
-                    font_size: sp(13)
-                    bold: True
-                    color: Theme.TEXT_COLOR
-                    size_hint_x: 1 if (board_widget.explorer_mode or not board_widget.preview_active) else EPSILON
-                    opacity: 1 if (board_widget.explorer_mode or not board_widget.preview_active) else 0
-                    text_size: self.size
-                    halign: 'center'
-                    valign: 'middle'
-                    shorten: True
-                    shorten_from: 'right'
                 BoxLayout:
+                    id: bottom_controls_row
                     orientation: 'horizontal'
-                    size_hint_x: 1 if (board_widget.preview_active and not board_widget.explorer_mode) else EPSILON
-                    opacity: 1 if (board_widget.preview_active and not board_widget.explorer_mode) else 0
-                    disabled: not board_widget.preview_active or board_widget.explorer_mode
-                    spacing: dp(5)
-                    JosekiActionButton:
-                        text: '|< T0'
-                        height: dp(26)
-                        padding_x: dp(8)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: root.jump_preview('game_start')
-                    JosekiActionButton:
-                        text: i18n._('deepjoseki:btn:span_start')
-                        height: dp(26)
-                        padding_x: dp(8)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: root.jump_preview('span_start')
-                    JosekiActionButton:
-                        text: '< -1'
-                        height: dp(26)
-                        padding_x: dp(8)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: board_widget.step_preview(-1)
+                    spacing: dp(8)
+
+                    # Persistent Highlighter Opacity Control (defaults to Light 45% in Joseki Tree)
+                    BoxLayout:
+                        orientation: 'horizontal'
+                        size_hint_x: None
+                        width: dp(310)
+                        spacing: dp(4)
+                        JosekiParamLabel:
+                            text: 'Highlight:'
+                            size_hint_x: None
+                            width: dp(58)
+                        JosekiChoiceChip:
+                            text: 'Off'
+                            is_active: root.highlight_opacity_val <= 0.02
+                            height: dp(22)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: root.set_highlight_opacity(0.0)
+                        JosekiChoiceChip:
+                            text: 'Light'
+                            is_active: 0.02 < root.highlight_opacity_val <= 0.65
+                            height: dp(22)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: root.set_highlight_opacity(0.45)
+                        JosekiChoiceChip:
+                            text: 'Normal'
+                            is_active: root.highlight_opacity_val >= 0.85
+                            height: dp(22)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: root.set_highlight_opacity(1.0)
+                        Slider:
+                            min: 0.0
+                            max: 1.0
+                            step: 0.01
+                            value: root.highlight_opacity_val
+                            cursor_size: dp(14), dp(14)
+                            size_hint_x: 1
+                            on_value: root.on_highlight_slider_changed(self.value)
+                        JosekiParamLabel:
+                            text: f"{int(round(root.highlight_opacity_val * 100))}%"
+                            size_hint_x: None
+                            width: dp(34)
+
+                    # Joseki Tree: timeline over every turn of the game on screen
+                    BoxLayout:
+                        orientation: 'horizontal'
+                        size_hint_x: 1 if board_widget.explorer_mode else EPSILON
+                        opacity: 1 if board_widget.explorer_mode else 0
+                        disabled: not board_widget.explorer_mode
+                        spacing: dp(6)
+                        JosekiTimeline:
+                            id: timeline
+                            on_seek: root.explorer_seek_turn(args[1])
+                        # The explanation lives on this icon, not on the bar: the pointer rests on the bar a lot.
+                        Label:
+                            text: '?'
+                            tooltip_text: 'Click or drag the bar to move through the game.\\nYellow: the joseki line works at that turn.\\nDark red: the line does not work there.\\nGrey: still being checked.\\nUnmarked: outside the stretch where your pattern fits.'
+                            size_hint: None, None
+                            size: dp(18), dp(18)
+                            pos_hint: {'center_y': 0.5}
+                            font_size: sp(12)
+                            bold: True
+                            color: Theme.TEXT_COLOR
+                            canvas.before:
+                                Color:
+                                    rgba: Theme.BOX_BACKGROUND_COLOR
+                                Ellipse:
+                                    pos: self.pos
+                                    size: self.size
+                                Color:
+                                    rgba: Theme.BUTTON_BORDER_COLOR
+                                Line:
+                                    circle: (self.center_x, self.center_y, self.width / 2)
+                                    width: 1
+                        Label:
+                            text: root.timeline_label
+                            font_size: sp(12)
+                            bold: True
+                            color: Theme.TEXT_COLOR
+                            size_hint_x: None
+                            width: dp(96)
+                            text_size: self.size
+                            halign: 'left'
+                            valign: 'middle'
+
+                    # Filter view tip
                     Label:
-                        text: root.preview_turn_label
-                        font_size: sp(12)
+                        text: root.board_footer_hint if (not board_widget.preview_active and not board_widget.explorer_mode) else ''
+                        font_size: sp(13)
                         bold: True
                         color: Theme.TEXT_COLOR
-                        size_hint_x: 1
+                        size_hint_x: 1 if (not board_widget.explorer_mode and not board_widget.preview_active) else EPSILON
+                        opacity: 1 if (not board_widget.explorer_mode and not board_widget.preview_active) else 0
                         text_size: self.size
                         halign: 'center'
                         valign: 'middle'
                         shorten: True
                         shorten_from: 'right'
-                    JosekiActionButton:
-                        text: '+1 >'
-                        height: dp(26)
-                        padding_x: dp(8)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: board_widget.step_preview(1)
-                    JosekiActionButton:
-                        text: i18n._('deepjoseki:btn:span_end')
-                        height: dp(26)
-                        padding_x: dp(8)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: board_widget.jump_preview_turn(board_widget.preview_data.span.end_turn) if board_widget.preview_data else None
-                    JosekiActionButton:
-                        text: 'End >|'
-                        height: dp(26)
-                        padding_x: dp(8)
-                        pos_hint: {'center_y': 0.5}
-                        on_left_release: root.jump_preview('game_end')
+                    BoxLayout:
+                        orientation: 'horizontal'
+                        size_hint_x: 1 if (board_widget.preview_active and not board_widget.explorer_mode) else EPSILON
+                        opacity: 1 if (board_widget.preview_active and not board_widget.explorer_mode) else 0
+                        disabled: not board_widget.preview_active or board_widget.explorer_mode
+                        spacing: dp(5)
+                        JosekiActionButton:
+                            text: '|< T0'
+                            height: dp(26)
+                            padding_x: dp(8)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: root.jump_preview('game_start')
+                        JosekiActionButton:
+                            text: i18n._('deepjoseki:btn:span_start')
+                            height: dp(26)
+                            padding_x: dp(8)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: root.jump_preview('span_start')
+                        JosekiActionButton:
+                            text: '< -1'
+                            height: dp(26)
+                            padding_x: dp(8)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: board_widget.step_preview(-1)
+                        Label:
+                            text: root.preview_turn_label
+                            font_size: sp(12)
+                            bold: True
+                            color: Theme.TEXT_COLOR
+                            size_hint_x: 1
+                            text_size: self.size
+                            halign: 'center'
+                            valign: 'middle'
+                            shorten: True
+                            shorten_from: 'right'
+                        JosekiActionButton:
+                            text: '+1 >'
+                            height: dp(26)
+                            padding_x: dp(8)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: board_widget.step_preview(1)
+                        JosekiActionButton:
+                            text: i18n._('deepjoseki:btn:span_end')
+                            height: dp(26)
+                            padding_x: dp(8)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: board_widget.jump_preview_turn(board_widget.preview_data.span.end_turn) if board_widget.preview_data else None
+                        JosekiActionButton:
+                            text: 'End >|'
+                            height: dp(26)
+                            padding_x: dp(8)
+                            pos_hint: {'center_y': 0.5}
+                            on_left_release: root.jump_preview('game_end')
 
         # --- Right Column: Exact same width (`self.height * Theme.RIGHT_PANEL_ASPECT_RATIO`) & PlayAnalyzeSelect header as KaTrainGui ---
         BoxLayout:
@@ -722,7 +960,7 @@ _JOSEKI_KV = """
                         is_active: root.active_stage_tab == 'tree'
                         disabled: not root.filter_has_run
                         opacity: 1 if root.filter_has_run else 0.45
-                        tooltip_text: '' if root.filter_has_run else 'Run a filter first: set up stones and a highlighted region, then click Find Matches. The Joseki Tree explores the games that filter finds.'
+                        tooltip_text: '' if root.filter_has_run else 'Run a filter first.\\nSet up stones and a highlighted region, then click Find Matches.\\nThe Joseki Tree explores the games that filter finds.'
                         on_left_release: root.on_tree_tab_clicked()
 
                 ScreenManager:
@@ -915,7 +1153,7 @@ _JOSEKI_KV = """
                                     JosekiSmallToggle:
                                         id: both_ranks_toggle
                                         text: i18n._('deepjoseki:both_players_in_rank')
-                                        tooltip_text: 'When enabled, BOTH Black and White must fall within [Min, Max] rank (otherwise at least one player).'
+                                        tooltip_text: 'On: both Black and White must be within the Min-Max rank.\\nOff: at least one player must be.'
                                         state: 'down'
                                         on_state: root.require_both_ranks = (self.state == 'down')
                                     JosekiSmallToggle:
@@ -927,7 +1165,7 @@ _JOSEKI_KV = """
                                     JosekiSmallToggle:
                                         id: allow_handicap_toggle
                                         text: i18n._('deepjoseki:allow_handicap')
-                                        tooltip_text: 'Include handicap or pre-placed setup stone games (excluded by default).'
+                                        tooltip_text: 'Include games with handicap or pre-placed setup stones.\\nExcluded by default.'
                                         state: 'normal'
                                         on_state: root.allow_handicap = (self.state == 'down')
                                     Widget:
@@ -1091,7 +1329,7 @@ _JOSEKI_KV = """
                                         JosekiParamInput:
                                             id: inp_sort_ideal_rank
                                             text: '9'
-                                            tooltip_text: 'Preferred player rank. You can type e.g. 15k, 4d or 9p.'
+                                            tooltip_text: 'Preferred player rank.\\nYou can type e.g. 15k, 4d or 9p.'
                                             size_hint_x: None
                                             width: dp(32)
                                             on_text: root.on_sort_ideal_text_edited(self.text)
@@ -1175,7 +1413,7 @@ _JOSEKI_KV = """
                                         spacing: dp(5)
                                         JosekiActionButton:
                                             text: 'Previous Sort Filters'
-                                            tooltip_text: 'Pick a sort order and filter you already used, so its saved results are reused.'
+                                            tooltip_text: 'Pick a sort order and filter you already used.\\nIts saved results are reused.'
                                             height: dp(26)
                                             padding_x: dp(8)
                                             pos_hint: {'center_y': 0.5}
@@ -1195,172 +1433,190 @@ _JOSEKI_KV = """
                                 size_hint_y: None
                                 height: self.minimum_height
                                 spacing: dp(5)
-                                Label:
-                                    text: 'Joseki Line Explorer'
-                                    font_size: sp(13.5)
-                                    bold: True
-                                    color: Theme.TEXT_COLOR
-                                    size_hint_y: None
-                                    height: dp(22)
-                                    text_size: self.size
-                                    halign: 'left'
-                                    valign: 'middle'
-                                    shorten: True
-                                    shorten_from: 'right'
-
-                                # Row 1: what counts as a playable line. Groups are spread evenly across the full width.
                                 BoxLayout:
+                                    orientation: 'horizontal'
                                     size_hint_y: None
-                                    height: dp(27)
-                                    BoxLayout:
+                                    height: dp(24)
+                                    spacing: dp(6)
+                                    on_touch_down: if self.collide_point(*args[1].pos): root.toggle_explorer_expanded()
+                                    JosekiDisclosure:
+                                        opened: root.explorer_expanded
+                                    Label:
+                                        text: 'Joseki Line Explorer'
+                                        font_size: sp(13.5)
+                                        bold: True
+                                        color: Theme.TEXT_COLOR
                                         size_hint_x: None
-                                        width: self.minimum_width
-                                        spacing: dp(4)
-                                        JosekiParamLabel:
-                                            text: 'MaxLoss<='
-                                            tooltip_text: 'Most points a line may lose in total, counted over every move played from the filter position onward (not per move). Games where the line loses more are dropped.'
-                                            size_hint_x: None
-                                            width: dp(64)
-                                        JosekiParamInput:
-                                            id: inp_explorer_max_loss
-                                            text: '2.0'
-                                            tooltip_text: 'Most points a line may lose in total, counted over every move played from the filter position onward (not per move). Games where the line loses more are dropped.'
-                                            size_hint_x: None
-                                            width: dp(34)
-                                            halign: 'center'
-                                            on_text_validate: root.apply_explorer_max_loss()
-                                            on_focus: if not self.focus: root.apply_explorer_max_loss()
-                                    Widget:
+                                        width: self.texture_size[0]
+                                    Label:
+                                        text: 'MaxLoss ' + inp_explorer_max_loss.text + ', ' + ('White' if root.explorer_first_player == 'W' else 'Black') + ' First'
+                                        font_size: sp(12)
+                                        color: Theme.PLAY_ANALYZE_TAB_COLOR
                                         size_hint_x: 1
-                                    BoxLayout:
-                                        size_hint_x: None
-                                        width: self.minimum_width
-                                        spacing: dp(4)
-                                        JosekiParamLabel:
-                                            text: 'Out>='
-                                            tooltip_text: 'Include follow-up moves outside the highlighted region when they work in at least this many games.'
-                                            size_hint_x: None
-                                            width: dp(38)
-                                        JosekiParamInput:
-                                            id: inp_min_outside_games
-                                            text: '5'
-                                            tooltip_text: 'Minimum surviving games required to show a follow-up move outside your highlighted box.'
-                                            size_hint_x: None
-                                            width: dp(34)
-                                            halign: 'center'
-                                            on_text_validate: root.apply_explorer_min_outside()
-                                            on_focus: if not self.focus: root.apply_explorer_min_outside()
-                                    Widget:
-                                        size_hint_x: 1
-                                    BoxLayout:
-                                        size_hint_x: None
-                                        width: self.minimum_width
-                                        spacing: dp(4)
-                                        JosekiParamLabel:
-                                            text: '1st:'
-                                            tooltip_text: 'Color of the first move played in the joseki sequence.'
-                                            size_hint_x: None
-                                            width: dp(24)
-                                        JosekiChoiceChip:
-                                            text: 'White'
-                                            tooltip_text: 'Explore joseki sequences where White plays first.'
-                                            is_active: root.explorer_first_player == 'W'
-                                            pos_hint: {'center_y': 0.5}
-                                            on_left_release: root.set_explorer_first_player('W')
-                                        JosekiChoiceChip:
-                                            text: 'Black'
-                                            tooltip_text: 'Explore joseki sequences where Black plays first.'
-                                            is_active: root.explorer_first_player == 'B'
-                                            pos_hint: {'center_y': 0.5}
-                                            on_left_release: root.set_explorer_first_player('B')
-
-                                # Row 2: how much is computed. Every change applies immediately.
+                                        text_size: self.size
+                                        halign: 'left'
+                                        valign: 'middle'
+                                        shorten: True
+                                        shorten_from: 'right'
                                 BoxLayout:
+                                    id: explorer_body
+                                    orientation: 'vertical'
                                     size_hint_y: None
-                                    height: dp(27)
+                                    height: dp(27) * 2 + dp(5)
+                                    spacing: dp(5)
+                                    # Row 1: what counts as a playable line. Groups are spread evenly across the full width.
                                     BoxLayout:
-                                        size_hint_x: None
-                                        width: self.minimum_width
-                                        spacing: dp(4)
-                                        JosekiParamLabel:
-                                            text: 'EvalVis:'
-                                            tooltip_text: 'KataGo visits per position. More is slower but steadier. Changing it re-evaluates the current line straight away.'
+                                        size_hint_y: None
+                                        height: dp(27)
+                                        BoxLayout:
                                             size_hint_x: None
-                                            width: dp(46)
-                                        JosekiParamInput:
-                                            id: inp_rollout_visits
-                                            text: '24'
-                                            tooltip_text: 'KataGo visits per position. Applied as soon as you press Enter or click away.'
+                                            width: self.minimum_width
+                                            spacing: dp(4)
+                                            JosekiParamLabel:
+                                                text: 'MaxLoss<='
+                                                tooltip_text: 'Most points a line may lose in total.\\nCounted over every move played from the filter position onward, not per move.\\nGames where the line loses more are dropped.'
+                                                size_hint_x: None
+                                                width: dp(64)
+                                            JosekiParamInput:
+                                                id: inp_explorer_max_loss
+                                                text: '2.0'
+                                                tooltip_text: 'Most points a line may lose in total.\\nCounted over every move played from the filter position onward, not per move.\\nGames where the line loses more are dropped.'
+                                                size_hint_x: None
+                                                width: dp(34)
+                                                halign: 'center'
+                                                on_text_validate: root.apply_explorer_max_loss()
+                                                on_focus: if not self.focus: root.apply_explorer_max_loss()
+                                        Widget:
+                                            size_hint_x: 1
+                                        BoxLayout:
                                             size_hint_x: None
-                                            width: dp(34)
-                                            halign: 'center'
-                                            on_text_validate: root.apply_explorer_eval_visits()
-                                            on_focus: if not self.focus: root.apply_explorer_eval_visits()
-                                    Widget:
-                                        size_hint_x: 1
+                                            width: self.minimum_width
+                                            spacing: dp(4)
+                                            JosekiParamLabel:
+                                                text: 'Out>='
+                                                tooltip_text: 'Include follow-up moves outside the highlighted region when they work in at least this many games.'
+                                                size_hint_x: None
+                                                width: dp(38)
+                                            JosekiParamInput:
+                                                id: inp_min_outside_games
+                                                text: '5'
+                                                tooltip_text: 'Minimum surviving games required to show a follow-up move outside your highlighted box.'
+                                                size_hint_x: None
+                                                width: dp(34)
+                                                halign: 'center'
+                                                on_text_validate: root.apply_explorer_min_outside()
+                                                on_focus: if not self.focus: root.apply_explorer_min_outside()
+                                        Widget:
+                                            size_hint_x: 1
+                                        BoxLayout:
+                                            size_hint_x: None
+                                            width: self.minimum_width
+                                            spacing: dp(4)
+                                            JosekiParamLabel:
+                                                text: '1st:'
+                                                tooltip_text: 'Color of the first move played in the joseki sequence.'
+                                                size_hint_x: None
+                                                width: dp(24)
+                                            JosekiChoiceChip:
+                                                text: 'White'
+                                                tooltip_text: 'Explore joseki sequences where White plays first.'
+                                                is_active: root.explorer_first_player == 'W'
+                                                pos_hint: {'center_y': 0.5}
+                                                on_left_release: root.set_explorer_first_player('W')
+                                            JosekiChoiceChip:
+                                                text: 'Black'
+                                                tooltip_text: 'Explore joseki sequences where Black plays first.'
+                                                is_active: root.explorer_first_player == 'B'
+                                                pos_hint: {'center_y': 0.5}
+                                                on_left_release: root.set_explorer_first_player('B')
+
+                                    # Row 2: how much is computed. Every change applies immediately.
                                     BoxLayout:
-                                        size_hint_x: None
-                                        width: self.minimum_width
-                                        spacing: dp(4)
-                                        JosekiParamLabel:
-                                            text: 'MaxG:'
-                                            tooltip_text: 'Target number of matching unique games maintained in the active Joseki Tree window (auto-backfills from sorted pool).'
+                                        size_hint_y: None
+                                        height: dp(27)
+                                        BoxLayout:
                                             size_hint_x: None
-                                            width: dp(36)
-                                        JosekiParamInput:
-                                            id: inp_explorer_max_games
-                                            text: '25'
-                                            tooltip_text: 'Target surviving games shown (default 25; dynamically refills from all filtered games as lines narrow).'
+                                            width: self.minimum_width
+                                            spacing: dp(4)
+                                            JosekiParamLabel:
+                                                text: 'EvalVis:'
+                                                tooltip_text: 'KataGo visits per position.\\nMore is slower but steadier.\\nChanging it re-evaluates the current line straight away.'
+                                                size_hint_x: None
+                                                width: dp(46)
+                                            JosekiParamInput:
+                                                id: inp_rollout_visits
+                                                text: '24'
+                                                tooltip_text: 'KataGo visits per position.\\nApplied as soon as you press Enter or click away.'
+                                                size_hint_x: None
+                                                width: dp(34)
+                                                halign: 'center'
+                                                on_text_validate: root.apply_explorer_eval_visits()
+                                                on_focus: if not self.focus: root.apply_explorer_eval_visits()
+                                        Widget:
+                                            size_hint_x: 1
+                                        BoxLayout:
                                             size_hint_x: None
-                                            width: dp(34)
-                                            halign: 'center'
-                                            on_text_validate: root.apply_explorer_max_games()
-                                            on_focus: if not self.focus: root.apply_explorer_max_games()
-                                    Widget:
-                                        size_hint_x: 1
-                                    BoxLayout:
-                                        size_hint_x: None
-                                        width: self.minimum_width
-                                        spacing: dp(4)
-                                        JosekiParamLabel:
-                                            text: 'Hover:'
-                                            tooltip_text: 'Number of variation moves previewed on the board when hovering over a viable candidate stone.'
+                                            width: self.minimum_width
+                                            spacing: dp(4)
+                                            JosekiParamLabel:
+                                                text: 'MaxG:'
+                                                tooltip_text: 'Target number of matching games kept in the Joseki Tree list.\\nRefills automatically from the sorted pool.'
+                                                size_hint_x: None
+                                                width: dp(36)
+                                            JosekiParamInput:
+                                                id: inp_explorer_max_games
+                                                text: '15'
+                                                tooltip_text: 'Target number of surviving games shown (default 15).\\nRefills from all filtered games as lines narrow.'
+                                                size_hint_x: None
+                                                width: dp(34)
+                                                halign: 'center'
+                                                on_text_validate: root.apply_explorer_max_games()
+                                                on_focus: if not self.focus: root.apply_explorer_max_games()
+                                        Widget:
+                                            size_hint_x: 1
+                                        BoxLayout:
                                             size_hint_x: None
-                                            width: dp(40)
-                                        JosekiParamInput:
-                                            id: inp_hover_pv_len
-                                            text: '10'
-                                            tooltip_text: 'Hover variation preview length in moves (default 10, including tenukis/extensions outside the box).'
+                                            width: self.minimum_width
+                                            spacing: dp(4)
+                                            JosekiParamLabel:
+                                                text: 'Hover:'
+                                                tooltip_text: 'Number of variation moves previewed on the board when hovering over a viable candidate stone.'
+                                                size_hint_x: None
+                                                width: dp(40)
+                                            JosekiParamInput:
+                                                id: inp_hover_pv_len
+                                                text: '12'
+                                                tooltip_text: 'Hover variation preview length in moves (default 12).\\nIncludes tenukis and extensions outside the box.'
+                                                size_hint_x: None
+                                                width: dp(34)
+                                                halign: 'center'
+                                                on_text_validate: root.apply_explorer_hover_len()
+                                                on_focus: if not self.focus: root.apply_explorer_hover_len()
+                                        Widget:
+                                            size_hint_x: 1
+                                        BoxLayout:
                                             size_hint_x: None
-                                            width: dp(34)
-                                            halign: 'center'
-                                            on_text_validate: root.apply_explorer_hover_len()
-                                            on_focus: if not self.focus: root.apply_explorer_hover_len()
-                                    Widget:
-                                        size_hint_x: 1
-                                    BoxLayout:
-                                        size_hint_x: None
-                                        width: self.minimum_width
-                                        spacing: dp(4)
-                                        JosekiParamLabel:
-                                            text: 'BFS:'
-                                            tooltip_text: 'Background Breadth-First Search precompute depth from the current line on screen (0 = off, 1 = default, 2+ = deeper).'
-                                            size_hint_x: None
-                                            width: dp(28)
-                                        JosekiParamInput:
-                                            id: inp_bfs_depth
-                                            text: '1'
-                                            tooltip_text: 'BFS precompute depth from the displayed line (0 skips precompute; >=2 computes deeper layers and saves continuously).'
-                                            size_hint_x: None
-                                            width: dp(34)
-                                            halign: 'center'
-                                            on_text_validate: root.apply_explorer_bfs_depth()
-                                            on_focus: if not self.focus: root.apply_explorer_bfs_depth()
+                                            width: self.minimum_width
+                                            spacing: dp(4)
+                                            JosekiParamLabel:
+                                                text: 'BFS:'
+                                                tooltip_text: 'Background precompute depth from the line on screen (Breadth-First Search).\\n0 = off\\n1 = default\\n2+ = deeper'
+                                                size_hint_x: None
+                                                width: dp(28)
+                                            JosekiParamInput:
+                                                id: inp_bfs_depth
+                                                text: '1'
+                                                tooltip_text: 'BFS precompute depth from the displayed line.\\n0 skips precompute.\\n2 or more computes deeper layers and saves continuously.'
+                                                size_hint_x: None
+                                                width: dp(34)
+                                                halign: 'center'
+                                                on_text_validate: root.apply_explorer_bfs_depth()
+                                                on_focus: if not self.focus: root.apply_explorer_bfs_depth()
 
                                 JosekiProgressBar:
                                     max: 1.0
                                     value: root.tree_progress_frac
-                                    tooltip_text: 'Current position: progress evaluating the games and candidate moves for the line on screen. The board is complete when this bar is full.'
+                                    tooltip_text: 'Current position: progress evaluating the games and candidate moves for the line on screen.\\nThe board is complete when this bar is full.'
                                     size_hint_y: None
                                     height: dp(12)
 
@@ -1413,6 +1669,21 @@ _JOSEKI_KV = """
                                         height: self.minimum_height
                                         orientation: 'vertical'
                                         spacing: dp(2)
+
+    # Game title: floats just under the board, sized and placed from the board (see `_update_board_chrome`).
+    Label:
+        id: game_title_row
+        text: root.preview_banner_text if board_widget.preview_active else ''
+        opacity: 1 if board_widget.preview_active else 0
+        font_size: max(1, root.title_font_px)
+        bold: True
+        color: Theme.PLAY_ANALYZE_TAB_COLOR
+        size_hint: None, None
+        text_size: self.size
+        halign: 'center'
+        valign: 'middle'
+        shorten: True
+        shorten_from: 'right'
 
     # Floating Hover Explanation Bubble for Right-Panel Controls
     BGBoxLayout:
@@ -1501,11 +1772,15 @@ class DeepJosekiScreen(Screen):
     min_rank_tier = StringProperty("kyu")  # "kyu", "dan", "pro"
     max_rank_tier = StringProperty("pro")  # "kyu", "dan", "pro"
     sort_expanded = BooleanProperty(True)
+    explorer_expanded = BooleanProperty(True)
+    key_scale = NumericProperty(1.0)
+    title_font_px = NumericProperty(14.0)
+    title_room_px = NumericProperty(0.0)
     sort_ideal_tier = StringProperty("pro")
     sort_thick_target = StringProperty("B")
     sort_thick_active = BooleanProperty(False)
     sort_summary_text = StringProperty("Skill")
-    explorer_moment_hint = StringProperty("Next sampled position")
+    timeline_label = StringProperty("")
     has_active_save = BooleanProperty(False)
     save_chip_text = StringProperty("Saves...")
     filter_has_run = BooleanProperty(False)
@@ -1551,7 +1826,7 @@ class DeepJosekiScreen(Screen):
         self.selected_match_idx: int = -1
         self._last_searched_sig: Optional[Tuple] = None
         self._search_gen: int = 0
-        self.explorer_hover_pv_len: int = 10
+        self.explorer_hover_pv_len: int = 12
 
         self.eval_cache = JosekiEvalCache()
         self.explorer_session: Optional[JosekiExplorerSession] = None
@@ -1559,7 +1834,16 @@ class DeepJosekiScreen(Screen):
         self.explorer_matched_games: List[MatchedExplorerGame] = []
         self.selected_tree_game_idx: int = 0
         self.selected_game_turn_idx: int = 0
-        self.explorer_pre_offset: int = 0  # <= 0: human-game turns stepped prior to the Joseki head
+        # Turns away from the anchor turn being shown as the plain game (no joseki line); 0 = at the anchor.
+        self.explorer_pre_offset: int = 0
+        # Timeline: a turn of the selected game chosen with the slider, as (game id, span, turn).
+        self._custom_anchor: Optional[Tuple[str, MatchSpan, int]] = None
+        self._timeline_key: Optional[Tuple] = None
+        self._timeline_turns: List[int] = []
+        self._nav_hold_key: Optional[str] = None
+        self._nav_hold_event = None
+        self._nav_hold_started: float = 0.0
+        self._nav_hold_seen: float = 0.0
         self._highlight_opacity_setup: float = 1.0
         self._highlight_opacity_tree: float = 0.45  # Default to Light (45%) in Joseki Tree view!
         self._tooltip_window_bound: bool = False
@@ -1586,25 +1870,202 @@ class DeepJosekiScreen(Screen):
             self.board_widget.on_explorer_step_back = self.explorer_step_left
             self.board_widget.on_explorer_hover_coord = self._on_explorer_hover_coord
             self._on_board_state_changed()
-        self._sort_body = self.ids.get("sort_body")
-        self._sort_card = self._sort_body.parent if self._sort_body is not None else None
-        self._apply_sort_expanded()
+        # Collapsible panels: body widget -> (its card, its position in the card).
+        self._collapsibles: Dict[str, Tuple[Any, Any, int]] = {}
+        for name, body_id in (("sort", "sort_body"), ("explorer", "explorer_body")):
+            body = self.ids.get(body_id)
+            if body is not None and body.parent is not None:
+                self._collapsibles[name] = (body, body.parent, body.parent.children.index(body))
+        self._apply_panel_expanded("sort", self.sort_expanded)
+        self._apply_panel_expanded("explorer", self.explorer_expanded)
+        bar, row, ham = self.ids.get("joseki_top_controls"), self.ids.get("key_row"), self.ids.get("joseki_hamburger")
+        if bar is not None and row is not None and ham is not None:
+            trig = Clock.create_trigger(self._update_board_chrome, 0)
+            self._chrome_trigger = trig
+            bar.bind(size=trig)
+            ham.bind(width=trig)
+            row.bind(minimum_width=trig)
+            self.bind(play_tool_label=trig)
+            if self.board_widget is not None:
+                self.board_widget.bind(explorer_mode=trig, preview_active=trig, pos=trig, size=trig)
+            trig()
+
+    KEY_SCALE_MIN = 0.4
+    KEY_SCALE_MAX = 3.0
+    key_balance_width = NumericProperty(0)
+    tool_scale = NumericProperty(1.0)
+    tool_row_width = NumericProperty(100.0)
+    tool_balance_width = NumericProperty(0)
+    BOARD_FOR_SCALE_1 = 600.0  # board width (dp) at which the filter view's tools are drawn at their base size
+    # Layout of the keys and the game title, as percentages of the drawn board's width.
+    KEY_ROW_WIDTH_PCT = 88.0  # width of the key row above the board
+    TITLE_FONT_PCT = 2.3  # title font size
+    TITLE_ROOM_PCT = 3.0  # extra height kept under the board for the title
+    TITLE_DROP_PCT = 1.75  # how far below the middle of that room the title sits
+
+    def _row_width_at(self, row, scale: float, current: float) -> float:
+        """Width a row of keys / buttons would have at `scale`, without looking at how its text is drawn now.
+
+        Deriving it from the row's current width fed the result back into itself: text does not scale
+        exactly in proportion, so the scale kept hopping between two values and the keys flickered.
+        Key caps and dividers scale exactly, so their width divided by the `current` scale is safe; text
+        is measured directly at the font size it would have. Stretchy spacers count as nothing.
+        """
+        from kivy.core.text import Label as CoreLabel
+
+        current = max(0.01, current)
+        cache = self.__dict__.setdefault("_key_text_widths", {})
+        children = []
+        for c in row.children:
+            if isinstance(c, BoxLayout):  # a group of keys: count its items as if they sat in the row
+                if c.width > 1 and c.opacity > 0:
+                    children.extend(c.children)
+            else:
+                children.append(c)
+        while children and (children[0].width <= 1 or children[0].opacity <= 0):
+            children.pop(0)
+        while children and (children[-1].width <= 1 or children[-1].opacity <= 0):
+            children.pop()
+        total, count = 0.0, 0
+        for c in children:
+            count += 1
+            if c.size_hint_x is not None:  # a spacer that takes up whatever room is left
+                continue
+            text = getattr(c, "text", None)
+            is_hint = type(c).__name__ == "JosekiKeyHint"
+            is_button = text is not None and hasattr(c, "label")
+            if c.width <= 1 or c.opacity <= 0 or not text or not (is_hint or is_button):
+                total += c.width / current * scale  # arrow and letter caps, dividers, hidden items (zero width)
+                continue
+            base_font = sp(11.5) if is_hint else (getattr(c, "base_font", None) or sp(12))
+            pad = 0.0 if is_hint else (getattr(c, "base_pad", None) or dp(11))
+            font_px = round(base_font * scale, 1)
+            font_name = c.font_name if is_hint else c.label.font_name
+            key = (text, font_name, font_px)
+            if key not in cache:
+                if len(cache) > 4000:
+                    cache.clear()
+                lbl = CoreLabel(text=text, font_size=font_px, font_name=font_name)
+                lbl.refresh()
+                cache[key] = float(lbl.texture.size[0])
+            total += cache[key] + 2 * pad * scale
+        return total + max(0, count - 1) * dp(4) * scale
+
+    def _update_board_chrome(self, *_args) -> None:
+        """Size and place the keys above the board and the game title from the drawn board itself.
+
+        The board is a square centred in its column; the key row is centred on it and takes a set share
+        of its width, and the title's font, room and position are shares of the same width. So when the
+        window is resized, the board, keys and title all change size together.
+        """
+        bar, row, ham = self.ids.get("joseki_top_controls"), self.ids.get("key_row"), self.ids.get("joseki_hamburger")
+        bw, title = self.board_widget, self.ids.get("game_title_row")
+        if bar is None or row is None or ham is None or bw is None or bar.width <= 2 or bw.width <= 2:
+            return
+        bx, by, side = bw.drawn_board_rect()
+        if side <= 2:
+            return
+        pct = side / 100.0
+
+        by_height = (bar.height - dp(6)) / dp(27)
+        bar_left = bar.to_window(bar.x, bar.y)[0]
+        bar_centre = bar_left + bar.width / 2
+        board_left = bw.to_window(bx, by)[0]
+        # A row justified to the board's edges: it starts at the board's left edge (or just after the
+        # menu button, where that overlaps the board) and ends at the board's right edge.
+        just_left = max(board_left, bar_left + ham.width + bar.spacing + dp(4))
+        just_right = min(board_left + side, bar_left + bar.width - bar.padding[2])
+        just_width = max(dp(50), just_right - just_left)
+        if abs(just_width - self.tool_row_width) > 0.5:
+            self.tool_row_width = just_width
+        # Each row is centred in its slot of the bar, with a spacer after it. A spacer of the "centred"
+        # width puts the row's centre on the bar's centre; every point taken off moves it half a point right.
+        just_shift = 2 * ((just_left + just_right) / 2 - bar_centre)
+
+        def justified_scale(r, current: float) -> float:
+            """Size that follows the board, shrunk if needed so both ends of row `r` fit with a gap between."""
+            sc = min(side / dp(self.BOARD_FOR_SCALE_1), by_height)
+            for _ in range(4):
+                need = self._row_width_at(r, sc, current) + dp(14) * sc
+                if need <= just_width:
+                    break
+                sc *= just_width / need
+            return round(max(self.KEY_SCALE_MIN, sc), 3)
+
+        if bw.explorer_mode:
+            # Joseki Tree keys: a share of the board's width, centred on the board, never taller than
+            # the bar or wider than the room beside the menu button.
+            room = bar.width - 2 * (ham.width + 2 * bar.spacing)
+            target = min(room, self.KEY_ROW_WIDTH_PCT * pct)
+            new = 1.0
+            for _ in range(4):  # text is not perfectly proportional to its font size, so close in on the target
+                new *= target / max(1.0, self._row_width_at(row, new, self.key_scale))
+            new = round(max(self.KEY_SCALE_MIN, min(self.KEY_SCALE_MAX, by_height, new)), 3)
+
+            # Hidden items at either end of the row (zero width, but still spaced) would pull the
+            # visible keys off centre; the spacer absorbs them.
+            def hidden_run(children) -> float:
+                total = 0.0
+                for c in children:
+                    if c.width > 1 and c.opacity > 0:
+                        break
+                    total += c.width + row.spacing
+                return total
+
+            trailing, leading = hidden_run(row.children), hidden_run(reversed(row.children))
+            balance = max(0.0, ham.width + bar.spacing - bar.padding[2] - trailing + leading)
+        else:
+            # Filter view, looking at a matched game: `Edit Pattern` left, keys right.
+            new = justified_scale(row, self.key_scale)
+            balance = max(0.0, ham.width + bar.spacing - bar.padding[2] - just_shift)
+        if abs(new - self.key_scale) > 0.002:
+            self.key_scale = new
+        if abs(balance - self.key_balance_width) > 0.25:
+            self.key_balance_width = balance
+
+        # Filter view tools: tool buttons left, undo / redo right, justified the same way.
+        tools = self.ids.get("tool_row")
+        if tools is not None:
+            ts = justified_scale(tools, self.tool_scale)
+            if abs(ts - self.tool_scale) > 0.002:
+                self.tool_scale = ts
+            # One more gap lies to the right of this row than of the key row (the hidden key row's slot).
+            tool_balance = max(0.0, ham.width - bar.spacing - bar.padding[2] - just_shift)
+            if abs(tool_balance - self.tool_balance_width) > 0.25:
+                self.tool_balance_width = tool_balance
+
+        # Title. The room kept for it changes the board's height, which can change the board's size, so
+        # small changes are ignored to keep this from chasing its own tail.
+        title_room = max(0.0, self.TITLE_ROOM_PCT * pct)
+        if abs(title_room - self.title_room_px) > 1.0:
+            self.title_room_px = title_room
+        self.title_font_px = max(1.0, round(self.TITLE_FONT_PCT * pct, 1))
+        if title is not None:
+            h = self.title_font_px * 1.5
+            centre_y = by - self.title_room_px / 2 - self.TITLE_DROP_PCT * pct
+            wx, wy = bw.to_window(bx, centre_y - h / 2)
+            title.size = (side, h)
+            title.pos = self.to_widget(wx, wy)
 
     def on_sort_expanded(self, *_args) -> None:
-        self._apply_sort_expanded()
+        self._apply_panel_expanded("sort", self.sort_expanded)
 
-    def _apply_sort_expanded(self) -> None:
-        """Show or hide the Sort By rows by adding / removing them from the panel.
+    def on_explorer_expanded(self, *_args) -> None:
+        self._apply_panel_expanded("explorer", self.explorer_expanded)
+
+    def _apply_panel_expanded(self, name: str, expanded: bool) -> None:
+        """Show or hide a panel's rows by adding / removing them from the panel.
 
         Merely shrinking the rows to zero height left invisible controls lying over the header,
         where they swallowed the click that should have re-expanded the panel.
         """
-        body, card = getattr(self, "_sort_body", None), getattr(self, "_sort_card", None)
-        if body is None or card is None:
+        entry = getattr(self, "_collapsibles", {}).get(name)
+        if entry is None:
             return
-        if self.sort_expanded and body.parent is None:
-            card.add_widget(body)
-        elif not self.sort_expanded and body.parent is not None:
+        body, card, index = entry
+        if expanded and body.parent is None:
+            card.add_widget(body, index=min(index, len(card.children)))
+        elif not expanded and body.parent is not None:
             card.remove_widget(body)
 
     def on_pre_enter(self, *_args):
@@ -1625,6 +2086,7 @@ class DeepJosekiScreen(Screen):
 
     def on_leave(self, *_args):
         self._hide_tooltip()
+        self._stop_nav_hold()
         if self.explorer_session is not None:
             self.explorer_session.pause()
         if self.active_save_store is not None:
@@ -1648,11 +2110,12 @@ class DeepJosekiScreen(Screen):
         ):
             self._hide_tooltip()
             return
-        # No hover explanations over the board itself or the bar under it; the toolbar above it has them.
+        # No hover explanations over the board itself; the bars above and below it have them.
         bw = self.board_widget
         if bw is not None:
             bw_right, bw_top = bw.to_window(bw.right, bw.top)
-            if pos[0] <= bw_right and pos[1] <= bw_top:
+            _bx, bw_bottom = bw.to_window(bw.x, bw.y)
+            if pos[0] <= bw_right and bw_bottom <= pos[1] <= bw_top:
                 self._hide_tooltip()
                 return
 
@@ -1871,6 +2334,74 @@ class DeepJosekiScreen(Screen):
             stack.extend(getattr(w, "children", []))
         return False
 
+    def explorer_step_game_turn(self, delta: int) -> None:
+        """W / S: move `delta` turns through the selected game, every turn, without skipping any."""
+        anchor = self._current_anchor()
+        if anchor is None or self.active_stage_tab != "tree":
+            self._stop_nav_hold()
+            return
+        self.explorer_seek_turn(anchor[2] + self.explorer_pre_offset + int(delta), snap=False)
+
+    def explorer_step_viable_turn(self, delta: int) -> None:
+        """Move to the previous / next turn of the selected game where the line works (wraps around)."""
+        anchor, sess = self._current_anchor(), self.explorer_session
+        if anchor is None or sess is None or self.active_stage_tab != "tree":
+            return
+        oks = sorted(t for t, v in sess.span_status().items() if v == "ok")
+        if not oks:
+            return
+        shown = anchor[2] + self.explorer_pre_offset
+        if delta > 0:
+            nxt = next((t for t in oks if t > shown), oks[0])
+        else:
+            nxt = next((t for t in reversed(oks) if t < shown), oks[-1])
+        if nxt != shown or self.explorer_pre_offset != 0:
+            self.explorer_seek_turn(nxt)
+
+    NAV_HOLD_DELAY_SEC = 0.25  # how long W / S / A / D must be held before it starts repeating
+    NAV_REPEAT_SEC = 0.03  # pace once it repeats (the same for all four keys)
+
+    def _nav_step(self, key: str, shift: bool = False) -> None:
+        if key in ("w", "s"):
+            self.explorer_step_game_turn((1 if key == "w" else -1) * (10 if shift else 1))
+        else:
+            self.explorer_step_viable_turn(-1 if key == "a" else 1)
+
+    def _start_nav_hold(self, key: str, shift: bool) -> None:
+        """Step once now, then keep stepping while the key stays down.
+
+        Our own timer is used instead of the keyboard's auto-repeat so the delay and pace are the same
+        for every key and on every computer; the keyboard's repeated key-down events are ignored.
+        """
+        self._stop_nav_hold()
+        self._nav_hold_key = key
+        self._nav_hold_started = time.time()
+        self._nav_step(key, shift)
+
+        def tick(_dt):
+            # Safety net for a missed key-up (e.g. the window lost focus): a held key keeps sending
+            # key-down events, so if they have stopped arriving the key is no longer down.
+            now = time.time()
+            if now - self._nav_hold_started > 1.5 and now - self._nav_hold_seen > 0.75:
+                self._stop_nav_hold()
+                return
+            self._nav_step(key, shift)
+
+        def begin(_dt):
+            self._nav_hold_event = Clock.schedule_interval(tick, self.NAV_REPEAT_SEC)
+
+        self._nav_hold_event = Clock.schedule_once(begin, self.NAV_HOLD_DELAY_SEC)
+
+    def _stop_nav_hold(self) -> None:
+        if self._nav_hold_event is not None:
+            self._nav_hold_event.cancel()
+            self._nav_hold_event = None
+        self._nav_hold_key = None
+
+    def on_key_up(self, keycode) -> None:
+        if keycode[1] == self._nav_hold_key:
+            self._stop_nav_hold()
+
     def press_nav_key(self, key: str) -> None:
         """A clickable key cap above the board: behaves exactly like pressing that key."""
         self.on_key_down((0, key), [])
@@ -1883,9 +2414,9 @@ class DeepJosekiScreen(Screen):
         bw = self.board_widget
 
         # In Tab 3 (Joseki Line Explorer):
-        # - Left: unplace joseki stones, then step prior to the Joseki head in the human game
-        # - Right: step back up to Joseki head, re-place chosen joseki stones, then step to next valid turn in game
-        # - Up/Down: cycle unique games (resetting pre-joseki offset back to the Joseki head!)
+        # - Left / Right: take back / re-place joseki moves (the line only)
+        # - W / S: one turn forward / back through the game; A / D: previous / next turn where the line works
+        # - Up / Down: select the previous / next game
         if self.active_stage_tab == "tree":
             if key == "left":
                 self.explorer_step_left(step=10 if shift else 1)
@@ -1893,9 +2424,12 @@ class DeepJosekiScreen(Screen):
             if key == "right":
                 self.explorer_step_right(step=10 if shift else 1)
                 return True
-            if key == "spacebar":
-                # Jump between the sampled positions of the game on screen (other turns where the pattern fits).
-                self.step_explorer_game_turn(1)
+            if key in ("w", "s", "a", "d"):
+                # W / S: one turn forward / back through the game. A / D: previous / next turn where the
+                # line works. All four repeat the same way while held (see `_start_nav_hold`).
+                self._nav_hold_seen = time.time()
+                if self._nav_hold_key != key:
+                    self._start_nav_hold(key, shift)
                 return True
             if key in ("up", "down") and self.explorer_matched_games:
                 delta = -1 if key == "up" else 1
@@ -2429,6 +2963,9 @@ class DeepJosekiScreen(Screen):
 
     def toggle_sort_expanded(self) -> None:
         self.sort_expanded = not self.sort_expanded
+
+    def toggle_explorer_expanded(self) -> None:
+        self.explorer_expanded = not self.explorer_expanded
         self._sync_save_ui_settings()
 
     def on_sort_ideal_text_edited(self, raw_text: str) -> None:
@@ -2724,12 +3261,13 @@ class DeepJosekiScreen(Screen):
             "sort_thick_target": self.sort_thick_target,
             "sort_thick_wt_text": self.inp_sort_thick_wt.text if self.inp_sort_thick_wt is not None else "0",
             "sort_expanded": bool(self.sort_expanded),
+            "explorer_expanded": bool(self.explorer_expanded),
             "explorer_first_player": self.explorer_first_player,
             "max_loss_text": self.inp_explorer_max_loss.text if self.inp_explorer_max_loss is not None else "2.0",
             "min_outside_text": self.inp_min_outside_games.text if self.inp_min_outside_games is not None else "5",
             "eval_visits_text": self.inp_rollout_visits.text if self.inp_rollout_visits is not None else "24",
-            "max_games_text": self.inp_explorer_max_games.text if self.inp_explorer_max_games is not None else "25",
-            "hover_len_text": self.inp_hover_pv_len.text if self.inp_hover_pv_len is not None else "10",
+            "max_games_text": self.inp_explorer_max_games.text if self.inp_explorer_max_games is not None else "15",
+            "hover_len_text": self.inp_hover_pv_len.text if self.inp_hover_pv_len is not None else "12",
             "bfs_depth_text": self.inp_bfs_depth.text if self.inp_bfs_depth is not None else "1",
             "highlight_opacity_setup": float(self._highlight_opacity_setup),
             "highlight_opacity_tree": float(self._highlight_opacity_tree),
@@ -2848,6 +3386,7 @@ class DeepJosekiScreen(Screen):
         if self.inp_sort_thick_wt is not None and "sort_thick_wt_text" in ui:
             self.inp_sort_thick_wt.text = str(ui["sort_thick_wt_text"])
         self.sort_expanded = bool(ui.get("sort_expanded", self.sort_expanded))
+        self.explorer_expanded = bool(ui.get("explorer_expanded", self.explorer_expanded))
 
         if "explorer_first_player" in ui:
             self.explorer_first_player = str(ui["explorer_first_player"] or "W")
@@ -2861,7 +3400,7 @@ class DeepJosekiScreen(Screen):
             self.inp_explorer_max_games.text = str(ui["max_games_text"])
         if self.inp_hover_pv_len is not None and "hover_len_text" in ui:
             self.inp_hover_pv_len.text = str(ui["hover_len_text"])
-            self.explorer_hover_pv_len = self._parse_int(self.inp_hover_pv_len, 10, 1)
+            self.explorer_hover_pv_len = self._parse_int(self.inp_hover_pv_len, 12, 1)
         if self.inp_bfs_depth is not None and "bfs_depth_text" in ui:
             self.inp_bfs_depth.text = str(ui["bfs_depth_text"])
 
@@ -3623,7 +4162,10 @@ class DeepJosekiScreen(Screen):
                 sub_txt = (
                     f"Error: {item.corrupt_error}"
                     if item.corrupt_error
-                    else (f"Pattern: {item.pattern_desc}  |  {item.eval_node_count:,} evals  |  Updated {ts_str}")
+                    else (
+                        f"Pattern: {item.pattern_desc}  |  {item.size_text}  |  "
+                        f"{item.eval_node_count:,} evals  |  Updated {ts_str}"
+                    )
                 )
                 dl = Label(
                     text=sub_txt,
@@ -3960,7 +4502,7 @@ class DeepJosekiScreen(Screen):
         fast_vis = max(6, min(vis, max(10, (vis * 2) // 5)))
         cand_vis = max(4, min(fast_vis, max(6, vis // 4)))
         seed_vis = max(3, min(8, fast_vis // 3))
-        max_g = self._parse_int(self.inp_explorer_max_games, 25, 1)
+        max_g = self._parse_int(self.inp_explorer_max_games, 15, 1)
         bfs_d = self._parse_int(self.inp_bfs_depth, 1, 0)
         engine = getattr(self.katrain, "engine", None) if self.katrain else None
 
@@ -3992,6 +4534,7 @@ class DeepJosekiScreen(Screen):
             on_update=_on_snap,
         )
         self.explorer_session = sess
+        self._timeline_key = None  # a new session has not scanned any game yet
         self.explorer_first_player = sess.first_player
         self._apply_explorer_snapshot(sess.snapshot())
         self._sync_save_ui_settings()
@@ -4027,7 +4570,7 @@ class DeepJosekiScreen(Screen):
         self._sync_save_ui_settings()
 
     def apply_explorer_max_games(self) -> None:
-        max_g = self._parse_int(self.inp_explorer_max_games, 25, 1)
+        max_g = self._parse_int(self.inp_explorer_max_games, 15, 1)
         if self.explorer_session is not None:
             self.explorer_session.set_max_games(max_g)
         self._sync_save_ui_settings()
@@ -4039,7 +4582,7 @@ class DeepJosekiScreen(Screen):
         self._sync_save_ui_settings()
 
     def apply_explorer_hover_len(self) -> None:
-        hlen = self._parse_int(self.inp_hover_pv_len, 10, 1)
+        hlen = self._parse_int(self.inp_hover_pv_len, 12, 1)
         self.explorer_hover_pv_len = hlen
         if self.board_widget is not None:
             self.board_widget.explorer_hover_pv_len = hlen
@@ -4048,8 +4591,79 @@ class DeepJosekiScreen(Screen):
             self.board_widget._redraw_trigger()
         self._sync_save_ui_settings()
 
+    def _current_anchor(self):
+        """`(game entry, span, turn)` the joseki line is applied to: the slider's turn, else the listed one."""
+        if not (0 <= self.selected_tree_game_idx < len(self.explorer_matched_games)):
+            return None
+        mg = self.explorer_matched_games[self.selected_tree_game_idx]
+        ca = self._custom_anchor
+        if ca is not None and ca[0] == mg.game.stable_id:
+            return (mg, ca[1], ca[2])
+        self._custom_anchor = None
+        t_idx = max(0, min(len(mg.valid_turns) - 1, self.selected_game_turn_idx))
+        vt = mg.valid_turns[t_idx]
+        return (mg, vt.span, vt.turn)
+
+    def _slider_turn_state(self) -> str:
+        """`'ok'`, `'fail'` or `'pending'` for a turn chosen on the timeline; `'ok'` for a listed position."""
+        ca, sess = self._custom_anchor, self.explorer_session
+        if ca is None or sess is None:
+            return "ok"
+        return sess.span_status().get(ca[2], "pending")
+
+    def explorer_seek_turn(self, turn: int, snap: bool = True) -> None:
+        """Timeline click / drag (`snap`) or W / S (`snap=False`): show `turn` of the selected game.
+
+        On a turn where the line can be applied (pattern fits and the first player is to move) the line
+        is shown there; on any other turn the plain game position is shown.
+        """
+        anchor = self._current_anchor()
+        sess = self.explorer_session
+        if anchor is None or sess is None:
+            return
+        mg, span, a_turn = anchor
+        turn = max(0, min(int(mg.game.num_turns), int(turn)))
+        elig = self._timeline_turns
+        if snap and elig and turn not in elig:
+            # Inside the stretch where the pattern fits, snap to the nearest turn the joseki applies to
+            # (the first player's turn) instead of showing the bare position after the opponent's move.
+            near = min(elig, key=lambda t: (abs(t - turn), t))
+            if abs(near - turn) <= 1 and min(elig) - 1 <= turn <= max(elig) + 1:
+                turn = near
+        new_span = sess.span_for_scan_turn(turn) if turn in elig else None
+        if new_span is not None:
+            self._custom_anchor = (mg.game.stable_id, new_span, turn)
+            self.explorer_pre_offset = 0
+            sess.set_span_focus(self._timeline_spans(mg, new_span), focus_turn=turn)
+        else:
+            self.explorer_pre_offset = turn - a_turn
+        self._sync_explorer_board_display()
+
+    def _timeline_spans(self, mg, span) -> List[MatchSpan]:
+        sess = self.explorer_session
+        spans = sess.spans_for_game(mg.game.uid) if sess is not None else []
+        same = [sp for sp in spans if sp.transform == span.transform]
+        return same or [span]
+
+    def _update_timeline(self, mg, span, anchor_turn: int, shown_turn: int) -> None:
+        tl = self.ids.get("timeline")
+        sess = self.explorer_session
+        if tl is None:
+            return
+        total = max(1, int(mg.game.num_turns))
+        key = (mg.game.stable_id, span.transform, sess.first_player if sess is not None else "")
+        if sess is not None and key != self._timeline_key:
+            self._timeline_key = key
+            self._timeline_turns = sess.set_span_focus(self._timeline_spans(mg, span), focus_turn=anchor_turn)
+        tl.total_turns = total
+        tl.value = shown_turn
+        tl.set_status(sess.span_status() if sess is not None else {})
+        self.timeline_label = f"Turn {shown_turn} / {total}"
+
     def _on_explorer_hover_coord(self, coord) -> None:
-        if coord is None or self.active_stage_tab != "tree" or self.explorer_pre_offset < 0:
+        if coord is None or self.active_stage_tab != "tree" or self.explorer_pre_offset != 0:
+            return
+        if self._slider_turn_state() != "ok":
             return
         sess = self.explorer_session
         snap = self.explorer_snapshot
@@ -4060,55 +4674,48 @@ class DeepJosekiScreen(Screen):
         # Trigger background PV extension up to `explorer_hover_pv_len` (default 10) if `coord` is a viable candidate!
         if not any(c.coord == coord for c in snap.candidates):
             return
-        mg = self.explorer_matched_games[self.selected_tree_game_idx]
-        t_idx = max(0, min(len(mg.valid_turns) - 1, self.selected_game_turn_idx))
-        vt = mg.valid_turns[t_idx]
-        hlen = self._parse_int(self.inp_hover_pv_len, 10, 1)
+        _mg, a_span, a_turn = self._current_anchor()
+        hlen = self._parse_int(self.inp_hover_pv_len, 12, 1)
         self.explorer_hover_pv_len = hlen
         sess.request_hover_pv(
-            span=vt.span,
-            turn=vt.turn,
+            span=a_span,
+            turn=a_turn,
             seq=snap.active_seq,
             coord=coord,
             target_len=hlen,
         )
 
     def explorer_play_move(self, coord) -> None:
-        if self.explorer_pre_offset < 0:
-            # Ignore corner joseki clicks while inspecting earlier pre-joseki human moves
+        if self.explorer_pre_offset != 0 or self._slider_turn_state() != "ok":
+            # Ignore joseki clicks while a plain game position is on screen, or on a timeline turn
+            # where the line does not work / has not been checked yet
             return
         if self._ensure_explorer_ready() and self.explorer_session is not None:
             self.explorer_session.play_move(coord)
 
+    def _return_to_line_turn(self) -> None:
+        """Left / Right act on the joseki line only: leave a plain game position for the line's turn."""
+        if self.explorer_pre_offset != 0:
+            self.explorer_pre_offset = 0
+            self._sync_explorer_board_display()
+
     def explorer_step_left(self, step: int = 1) -> None:
+        """Left: take back joseki moves. Never walks into the game itself (that is W / S)."""
         if not self._ensure_explorer_ready() or self.explorer_session is None:
             return
-        snap = self.explorer_snapshot
-        # 1. If stones are currently placed on the Joseki line, unplace them first
-        if self.explorer_pre_offset == 0 and snap is not None and snap.cursor > 0:
-            self.explorer_session.step_left()
-            return
-        # 2. At the Joseki head (`cursor == 0`): step backward into the human game prior to the Joseki!
-        if 0 <= self.selected_tree_game_idx < len(self.explorer_matched_games):
-            mg = self.explorer_matched_games[self.selected_tree_game_idx]
-            t_idx = max(0, min(len(mg.valid_turns) - 1, self.selected_game_turn_idx))
-            anchor_turn = mg.valid_turns[t_idx].turn
-            new_offset = max(-anchor_turn, self.explorer_pre_offset - max(1, step))
-            if new_offset != self.explorer_pre_offset:
-                self.explorer_pre_offset = new_offset
-                self._sync_explorer_board_display()
+        self._return_to_line_turn()
+        for _ in range(max(1, step)):
+            if not self.explorer_session.step_left():
+                break
 
     def explorer_step_right(self, step: int = 1) -> None:
+        """Right: re-place joseki moves that were taken back. Does nothing at the end of the line."""
         if not self._ensure_explorer_ready() or self.explorer_session is None:
             return
-        # 1. If viewing prior human game moves (`explorer_pre_offset < 0`), step forward toward Joseki head!
-        if self.explorer_pre_offset < 0:
-            self.explorer_pre_offset = min(0, self.explorer_pre_offset + max(1, step))
-            self._sync_explorer_board_display()
-            return
-        # 2. If `cursor < len(full_seq)` (user backed up along their chosen joseki line), re-place next stone.
-        #    At the end of the line Right does nothing: other moments of this game are reached with Space.
-        self.explorer_session.step_right()
+        self._return_to_line_turn()
+        for _ in range(max(1, step)):
+            if not self.explorer_session.step_right():
+                break
 
     def explorer_reset_line(self) -> None:
         self.explorer_pre_offset = 0
@@ -4118,8 +4725,8 @@ class DeepJosekiScreen(Screen):
     @staticmethod
     def _format_bfs_bar_tooltip(snap: ExplorerSnapshot) -> str:
         base = (
-            "Precompute (BFS): background look-ahead from the line on screen, local moves only, "
-            "so the next clicks load instantly. "
+            "Precompute (BFS): background look-ahead from the line on screen.\n"
+            "Local moves only, so the next clicks load instantly.\n"
         )
         if snap.bfs_depth <= 0:
             return base + "Off (BFS: 0)."
@@ -4131,7 +4738,7 @@ class DeepJosekiScreen(Screen):
             state = f"Working on depth {snap.bfs_active_layer} of {snap.bfs_depth}."
         else:
             state = f"Target depth {snap.bfs_depth}."
-        return base + state + " The bar is an estimate: the tree is discovered as it is searched."
+        return base + state + "\nThe bar is an estimate: the tree is discovered as it is searched."
 
     def _annotate_best_local_losses(self, snap: ExplorerSnapshot) -> None:
         """Give every listed moment the loss of its best local move, exactly as drawn on the stones.
@@ -4243,21 +4850,12 @@ class DeepJosekiScreen(Screen):
         # Moving to a game always resets pre-joseki human offset back to the Joseki head!
         self._preferred_selected_game_id = None  # an explicit choice outranks the restored selection
         self.explorer_pre_offset = 0
+        if idx != self.selected_tree_game_idx:
+            self._custom_anchor = None
         self.selected_tree_game_idx = idx
         self._refresh_tree_games_rv()
         self._sync_explorer_board_display()
         self._sync_save_ui_settings()
-
-    def step_explorer_game_turn(self, delta: int) -> None:
-        if not (0 <= self.selected_tree_game_idx < len(self.explorer_matched_games)):
-            return
-        mg = self.explorer_matched_games[self.selected_tree_game_idx]
-        if len(mg.valid_turns) <= 1:
-            return
-        self.explorer_pre_offset = 0
-        self.selected_game_turn_idx = (self.selected_game_turn_idx + delta) % len(mg.valid_turns)
-        self._refresh_tree_games_rv()
-        self._sync_explorer_board_display()
 
     def _sync_explorer_board_display(self) -> None:
         bw = self.board_widget
@@ -4266,29 +4864,14 @@ class DeepJosekiScreen(Screen):
             return
 
         active = snap.active_seq
-        if 0 <= self.selected_tree_game_idx < len(self.explorer_matched_games):
-            mg = self.explorer_matched_games[self.selected_tree_game_idx]
-            self.explorer_has_multi_turns = len(mg.valid_turns) > 1
-            self.explorer_moment_hint = (
-                f"Next sampled position ({max(0, min(len(mg.valid_turns) - 1, self.selected_game_turn_idx)) + 1}/{len(mg.valid_turns)})"
-                if len(mg.valid_turns) > 1
-                else "Next sampled position"
-            )
-            t_idx = max(0, min(len(mg.valid_turns) - 1, self.selected_game_turn_idx))
-            vt = mg.valid_turns[t_idx]
-            preview = self.datasets.build_mapped_preview(vt.span)
-
-            if self.explorer_pre_offset < 0:
-                disp_turn = max(0, vt.turn + self.explorer_pre_offset)
-                self.explorer_seq_text = (
-                    f"Pre-Joseki Context: T{disp_turn} ({-self.explorer_pre_offset} before T{vt.turn})"
-                )
-                if self.explorer_has_multi_turns:
-                    self.explorer_same_game_turn_text = (
-                        f"T{vt.turn} ({t_idx + 1}/{len(mg.valid_turns)}) [at T{disp_turn}]"
-                    )
-                else:
-                    self.explorer_same_game_turn_text = ""
+        anchor = self._current_anchor()
+        if anchor is not None:
+            mg, a_span, a_turn = anchor
+            preview = self.datasets.build_mapped_preview(a_span)
+            total = int(mg.game.num_turns)
+            if self.explorer_pre_offset != 0:
+                disp_turn = max(0, min(total, a_turn + self.explorer_pre_offset))
+                self._update_timeline(mg, a_span, a_turn, disp_turn)
                 bw.show_explorer_state(
                     preview=preview,
                     turn=disp_turn,
@@ -4296,33 +4879,34 @@ class DeepJosekiScreen(Screen):
                     candidates=[],
                     next_player=snap.next_player,
                 )
+            elif self._slider_turn_state() in ("fail", "pending"):
+                # A turn picked on the timeline where the line does not work (red) or is not checked yet
+                # (grey): no candidate moves are offered, and on a red turn the line is not drawn either.
+                self._update_timeline(mg, a_span, a_turn, a_turn)
+                bw.show_explorer_state(
+                    preview=preview,
+                    turn=a_turn,
+                    seq=active if self._slider_turn_state() == "pending" else [],
+                    candidates=[],
+                    next_player=snap.next_player,
+                )
             else:
-                if not active:
-                    self.explorer_seq_text = f"Start @ T{vt.turn} ({snap.next_player} to play)"
-                else:
-                    seq_str = " -> ".join(f"{p} {coord_to_gtp(c)}" for p, c in active)
-                    self.explorer_seq_text = f"Line ({len(active)}): {seq_str}"
-                if self.explorer_has_multi_turns:
-                    self.explorer_same_game_turn_text = (
-                        f"T{vt.turn} ({t_idx + 1}/{len(mg.valid_turns)}, {vt.line_loss:.2f}pt)"
-                    )
-                else:
-                    self.explorer_same_game_turn_text = ""
+                self._update_timeline(mg, a_span, a_turn, a_turn)
                 cur_details = (
                     self.explorer_session.candidate_details_for_game_turn(
-                        span=vt.span,
-                        turn=vt.turn,
+                        span=a_span,
+                        turn=a_turn,
                         seq=active,
                         candidate_coords=[c.coord for c in snap.candidates],
                     )
                     if self.explorer_session is not None
                     else None
                 )
-                hlen = self._parse_int(self.inp_hover_pv_len, 10, 1)
+                hlen = self._parse_int(self.inp_hover_pv_len, 12, 1)
                 self.explorer_hover_pv_len = hlen
                 bw.show_explorer_state(
                     preview=preview,
-                    turn=vt.turn,
+                    turn=a_turn,
                     seq=active,
                     candidates=snap.candidates,
                     next_player=snap.next_player,
@@ -4333,8 +4917,7 @@ class DeepJosekiScreen(Screen):
                 if bw._hover_coord is not None:
                     self._on_explorer_hover_coord(bw._hover_coord)
         else:
-            self.explorer_has_multi_turns = False
-            self.explorer_same_game_turn_text = ""
+            self.timeline_label = ""
             bw.show_explorer_state(
                 preview=bw.preview_data,
                 turn=int(bw.preview_turn),
@@ -4361,6 +4944,3 @@ class DeepJosekiScreen(Screen):
             bw.jump_preview_turn(sp_obj.end_turn)
         elif target == "game_end":
             bw.jump_preview_turn(sp_obj.game.num_turns)
-
-    def open_preview_in_main_analysis(self) -> None:
-        self.exit_to_main_mode("analyze")

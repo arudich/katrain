@@ -380,6 +380,33 @@ class SaveStateSummary:
     eval_node_count: int
     updated_at: float
     corrupt_error: str = ""
+    size_bytes: int = 0  # on disk, including SQLite's write-ahead log when present
+
+    @property
+    def size_text(self) -> str:
+        return format_file_size(self.size_bytes)
+
+
+def save_file_size(path: Path) -> int:
+    """Bytes a save takes on disk: the `.jstate` file plus its write-ahead log, if any."""
+    total = 0
+    for f in (path, path.with_name(path.name + "-wal")):
+        try:
+            total += f.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def format_file_size(num_bytes: int) -> str:
+    n = max(0, int(num_bytes))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    if n < 1024**3:
+        return f"{n / 1024**2:.1f} MB"
+    return f"{n / 1024**3:.2f} GB"
 
 
 def _init_save_schema(conn: sqlite3.Connection) -> None:
@@ -471,6 +498,7 @@ def list_save_states(saves_dir: Optional[Path] = None) -> List[SaveStateSummary]
                         pattern_desc=suggest_save_title(pat),
                         eval_node_count=int(ev_cnt_r[0]) if ev_cnt_r else 0,
                         updated_at=upd,
+                        size_bytes=save_file_size(fpath),
                     )
                 )
             finally:
@@ -485,6 +513,7 @@ def list_save_states(saves_dir: Optional[Path] = None) -> List[SaveStateSummary]
                     eval_node_count=0,
                     updated_at=fpath.stat().st_mtime if fpath.exists() else 0.0,
                     corrupt_error=str(exc),
+                    size_bytes=save_file_size(fpath),
                 )
             )
     out.sort(key=lambda item: -item.updated_at)

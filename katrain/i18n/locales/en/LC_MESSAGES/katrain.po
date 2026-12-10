@@ -1160,9 +1160,6 @@ msgstr "Clear Stones"
 msgid "deepjoseki:btn:clear_region"
 msgstr "Clear Box"
 
-msgid "deepjoseki:btn:open_in_analysis"
-msgstr "Open in Analysis"
-
 msgid "deepjoseki:btn:edit_pattern"
 msgstr "Edit Pattern"
 
