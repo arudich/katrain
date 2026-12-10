@@ -224,6 +224,22 @@ class JosekiSortConfig:
 
         return log_score
 
+    def summary_names(self) -> str:
+        """What is being sorted by, without the weights (e.g. `Mid game, Skill`)."""
+        parts = [
+            name
+            for weight, name in (
+                (self.opening_weight, "Opening"),
+                (self.midgame_weight, "Mid game"),
+                (self.endgame_weight, "Endgame"),
+                (self.skill_weight, "Skill"),
+                (self.loss_weight, "Points lost"),
+                (self.thickness_weight, "Thickness"),
+            )
+            if weight != 0.0
+        ]
+        return ", ".join(parts) if parts else "Default order"
+
     def summary_label(self) -> str:
         parts: List[str] = []
         if self.opening_weight != 0.0:
@@ -339,7 +355,7 @@ def sort_explorer_games(games: Sequence, sort_cfg: JosekiSortConfig, mask_bb: in
                 g.num_turns,
                 g.black_rank,
                 g.white_rank,
-                points_lost=vt.line_loss,
+                points_lost=getattr(vt, "sort_loss", vt.line_loss),
                 net_thickness=net_tau,
             )
 
@@ -353,10 +369,19 @@ def sort_explorer_games(games: Sequence, sort_cfg: JosekiSortConfig, mask_bb: in
 
         best_score = max(turn_scores.values(), default=0.0)
         cloned = MatchedExplorerGame(game=g, valid_turns=ordered_turns)
+        # The games on screen are always listed by how little the best local move loses in the moment
+        # shown for each game (to the 0.1pt shown on the stones); the Sort By score breaks ties.
+        shown = ordered_turns[0] if ordered_turns else None
+        shown_loss = 0.0
+        if shown is not None:
+            best_total = getattr(shown, "best_local_loss", None)
+            # Loss of the best next local move on its own (the number on the stone); until any local move
+            # has been evaluated for this moment, fall back to what the line has lost so far.
+            shown_loss = round(shown.line_loss if best_total is None else best_total - shown.line_loss, 1)
         key = (
             1 if g.has_bot_player else 0,
+            shown_loss,
             -best_score,
-            cloned.best_line_loss,
             g.uid,
         )
         scored_games.append((key, cloned))

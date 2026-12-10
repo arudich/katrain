@@ -1066,23 +1066,16 @@ msgstr "Span Start"
 
 #. TODO
 msgid "deepjoseki:err:no_games"
-msgstr "No dataset loaded yet — download or import human games above."
+msgstr ""
+"No games yet. Click Import Games... to add a folder or download a pack."
 
 #. TODO
 msgid "deepjoseki:btn:clear_region"
 msgstr "Clear Box"
 
 #. TODO
-msgid "deepjoseki:btn:download_packs"
-msgstr "Dataset Packs..."
-
-#. TODO
 msgid "btn:Joseki"
 msgstr "Joseki"
-
-#. TODO
-msgid "deepjoseki:tree_controls_title"
-msgstr "Joseki Line Explorer"
 
 #. TODO
 msgid "deepjoseki:err:empty_region"
@@ -1097,16 +1090,8 @@ msgid "deepjoseki:tool:box_sub"
 msgstr "Box -"
 
 #. TODO
-msgid "deepjoseki:btn:undo_box"
-msgstr "Undo Box"
-
-#. TODO
 msgid "deepjoseki:btn:open_in_analysis"
 msgstr "Open in Analysis"
-
-#. TODO
-msgid "deepjoseki:btn:import_sgfs"
-msgstr "Import SGFs..."
 
 #. TODO
 msgid "deepjoseki:include_unranked"
@@ -1118,9 +1103,7 @@ msgstr "Highlight a region and click Find Matches."
 
 #. TODO
 msgid "deepjoseki:board_workspace_hint"
-msgstr ""
-"Tip: Play or place stones, then drag one or more Box+ / Box- rectangles (or "
-"Shift-drag) to highlight your region."
+msgstr "Place stones, then Shift-drag (or use Box +) to highlight a region"
 
 #. TODO
 msgid "menu:deepjoseki"
@@ -1133,8 +1116,8 @@ msgstr "2. Joseki Tree"
 #. TODO
 msgid "deepjoseki:no_datasets_loaded"
 msgstr ""
-"No games loaded yet. Click 'Download Packs...' or 'Import SGFs...' to index "
-"human games."
+"No games in use yet. Click Import Games... to add your own SGF folders or "
+"download game packs."
 
 #. TODO
 msgid "deepjoseki:tree_ready_hint"
@@ -1143,16 +1126,8 @@ msgstr ""
 "games."
 
 #. TODO
-msgid "deepjoseki:btn:redo_stone"
-msgstr "Redo"
-
-#. TODO
 msgid "deepjoseki:tool:black"
 msgstr "Black"
-
-#. TODO
-msgid "deepjoseki:filter_title"
-msgstr "Skill Filter & Symmetry Search"
 
 #. TODO
 msgid "deepjoseki:min_rank"
@@ -1171,24 +1146,8 @@ msgid "deepjoseki:max_rank"
 msgstr "Max:"
 
 #. TODO
-msgid "deepjoseki:btn:undo_stone"
-msgstr "Undo"
-
-#. TODO
 msgid "deepjoseki:preset:all"
 msgstr "All"
-
-#. TODO
-msgid "deepjoseki:dataset_title"
-msgstr "Human Game Dataset"
-
-#. TODO
-msgid "deepjoseki:matches_title"
-msgstr "Matched Games & Turn Spans"
-
-#. TODO
-msgid "deepjoseki:tool:erase"
-msgstr "Erase"
 
 #. TODO
 msgid "deepjoseki:allow_handicap"

@@ -71,9 +71,10 @@ class JosekiBoardWidget(Widget):
         self.on_explorer_step_back: Optional[Callable[[], None]] = None
         self.on_explorer_hover_coord: Optional[Callable[[Optional[Coord]], None]] = None
 
-        # Pattern setup state + undo/redo stack of (black_bb, white_bb, next_play_color)
+        # Pattern setup state + one undo/redo stack covering stones AND highlight boxes:
+        # (black_bb, white_bb, next_play_color, region_ops)
         self._board = FastBoard19()
-        self._history: List[Tuple[int, int, str]] = [(0, 0, "B")]
+        self._history: List[Tuple[int, int, str, Tuple[RegionOp, ...]]] = [(0, 0, "B", ())]
         self._history_idx: int = 0
 
         # Composite region operations (union / subtraction of rectangles)
@@ -82,13 +83,13 @@ class JosekiBoardWidget(Widget):
         if DEV_PRESET_INITIAL_PATTERN:
             self._board.set_stone("B", 3, 16)  # D17
             self._board.set_stone("B", 2, 13)  # C14
-            self._history = [(self._board.black, self._board.white, "W")]
             self.next_play_color = "W"
             self.region_ops = [
                 RegionOp(rect=(0, 4, 14, 18), subtract=False),  # A15..E19
                 RegionOp(rect=(0, 3, 12, 13), subtract=False),  # A13..D14
             ]
             self.mask_bb = build_region_bb(self.region_ops)
+            self._history = [(self._board.black, self._board.white, "W", tuple(self.region_ops))]
         self._drag_rect: Optional[Rect] = None
         self._drag_subtract: bool = False
         self._hover_coord: Optional[Coord] = None
@@ -159,25 +160,38 @@ class JosekiBoardWidget(Widget):
 
     def _push_board_history(self) -> None:
         del self._history[self._history_idx + 1 :]
-        self._history.append((self._board.black, self._board.white, self.next_play_color))
+        self._history.append((self._board.black, self._board.white, self.next_play_color, tuple(self.region_ops)))
         self._history_idx = len(self._history) - 1
         self._notify_changed()
 
-    def undo_stone(self) -> None:
-        if self.preview_active or self._history_idx <= 0:
-            return
-        self._history_idx -= 1
-        b, w, nxt = self._history[self._history_idx]
+    def _restore_history(self, idx: int) -> None:
+        self._history_idx = idx
+        b, w, nxt, ops = self._history[idx]
         self._board.black, self._board.white, self.next_play_color = b, w, nxt
+        self.region_ops = list(ops)
+        self.mask_bb = build_region_bb(self.region_ops) if self.region_ops else 0
         self._notify_changed()
 
-    def redo_stone(self) -> None:
-        if self.preview_active or self._history_idx >= len(self._history) - 1:
-            return
-        self._history_idx += 1
-        b, w, nxt = self._history[self._history_idx]
-        self._board.black, self._board.white, self.next_play_color = b, w, nxt
-        self._notify_changed()
+    @property
+    def can_undo(self) -> bool:
+        return not self.preview_active and self._history_idx > 0
+
+    @property
+    def can_redo(self) -> bool:
+        return not self.preview_active and self._history_idx < len(self._history) - 1
+
+    def undo(self) -> bool:
+        """Step back one setup action (a stone, a highlight box, or a clear)."""
+        if not self.can_undo:
+            return False
+        self._restore_history(self._history_idx - 1)
+        return True
+
+    def redo(self) -> bool:
+        if not self.can_redo:
+            return False
+        self._restore_history(self._history_idx + 1)
+        return True
 
     def clear_stones(self) -> None:
         if self.preview_active:
@@ -192,21 +206,14 @@ class JosekiBoardWidget(Widget):
     def add_region_op(self, rect: Rect, subtract: bool = False) -> None:
         self.region_ops.append(RegionOp(rect=normalize_rect(*rect), subtract=subtract))
         self.mask_bb = build_region_bb(self.region_ops)
-        self._notify_changed()
-
-    def undo_region_op(self) -> None:
-        if not self.region_ops:
-            return
-        self.region_ops.pop()
-        self.mask_bb = build_region_bb(self.region_ops)
-        self._notify_changed()
+        self._push_board_history()
 
     def clear_region(self) -> None:
         if not self.region_ops and self.mask_bb == 0:
             return
         self.region_ops.clear()
         self.mask_bb = 0
-        self._notify_changed()
+        self._push_board_history()
 
     def load_pattern_spec(
         self,
@@ -226,7 +233,8 @@ class JosekiBoardWidget(Widget):
         self.region_ops = list(region_ops)
         computed_mask = build_region_bb(self.region_ops) if self.region_ops else 0
         self.mask_bb = computed_mask if computed_mask != 0 else (int(mask_bb) & FULL_BOARD_MASK)
-        self._board_history = [(self._board.black, self._board.white, self.next_play_color)]
+        self._history = [(self._board.black, self._board.white, self.next_play_color, tuple(self.region_ops))]
+        self._history_idx = 0
         self._notify_changed()
 
     # --- Match preview API ---
@@ -450,7 +458,7 @@ class JosekiBoardWidget(Widget):
         # Right-click erases a stone (or undoes last region box when in region mode)
         if button == "right":
             if self.tool_mode in ("region_add", "region_sub"):
-                self.undo_region_op()
+                self.undo()
                 return True
             coord = self._px_to_closest_coord(touch.x, touch.y)
             if coord is not None and self._board.color_at(*coord) is not None:

@@ -356,3 +356,102 @@ def test_bfs_depth_zero_skips_and_depth_two_runs_strict_layer_by_layer_bfs():
     first_len3 = lengths.index(3)
     assert all(ln <= 2 for ln in lengths[:first_len3])
     sess2.close()
+
+
+def test_year_filter_is_exact_and_excludes_undated_games(tmp_path: Path):
+    def sgf(name: str, date: str) -> bytes:
+        dt = f"DT[{date}]" if date else ""
+        return (
+            f"(;FF[4]GM[1]SZ[19]KM[6.5]PB[{name}]PW[x]BR[9p]WR[9p]{dt}".encode()
+            + b";B[dc];W[pp]"
+            + b";B[jj];W[kk]" * 16
+            + b")"
+        )
+
+    recs = [
+        parse_sgf_mainline_fast(sgf(n, d), source_key=f"y:{n}")
+        for n, d in (
+            ("old", "1995-06-19"),
+            ("y2018", "2018-12-31"),
+            ("y2019", "2019-01-01"),
+            ("new", "2024"),
+            ("undated", ""),
+        )
+    ]
+    assert all(r is not None for r in recs)
+    write_records_to_sqlite(tmp_path / "years.db", recs, pack_label="Years")
+    ds = JosekiDatasetCollection(datasets_dir=tmp_path)
+    assert ds.reload_all() == 5
+    assert {g.black_name: g.year for g in ds.games} == {
+        "old": 1995,
+        "y2018": 2018,
+        "y2019": 2019,
+        "new": 2024,
+        "undated": None,
+    }
+
+    mask = build_region_bb([RegionOp((0, 4, 14, 18), False)])
+    ub = BIT[16 * BOARD_SIZE + 3]
+
+    def names(**kw):
+        spans, _ = ds.search_pattern(mask_bb=mask, user_black_bb=ub, user_white_bb=0, **kw)
+        return {sp.game.black_name for sp in spans}
+
+    assert names() == {"old", "y2018", "y2019", "new", "undated"}
+    assert names(year_min=2019) == {"y2019", "new"}  # AI era
+    assert names(year_max=2018) == {"old", "y2018"}  # Pre-AI
+    assert names(year_min=2018, year_max=2019) == {"y2018", "y2019"}
+
+
+def test_user_folder_games_are_indexed_in_place_and_follow_the_folder(tmp_path: Path):
+    import shutil
+
+    ds_dir = tmp_path / "datasets"
+    folder = tmp_path / "my games"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "a.sgf").write_bytes(_make_sample_sgf("FolderA", "x", "3d", "3d"))
+    (folder / "sub" / "b.SGF").write_bytes(_make_sample_sgf("FolderB", "x", "5k", "5k"))
+    (folder / "notes.txt").write_text("not a game")
+    (folder / "broken.sgf").write_bytes(b"not an sgf")
+    before = sorted(p.name for p in folder.rglob("*"))
+
+    ds = JosekiDatasetCollection(datasets_dir=ds_dir)
+    pid = ds.add_user_folder(folder)
+    assert ds.add_user_folder(folder) == pid  # idempotent
+    assert ds.reload_all() == 2
+    assert {g.black_name for g in ds.games} == {"FolderA", "FolderB"}
+    # SGFs are read where they are: nothing added to the folder, no SGF bytes kept in the index.
+    assert sorted(p.name for p in folder.rglob("*")) == before
+    import sqlite3
+
+    conn = sqlite3.connect(str(ds_dir / f"{pid}.db"))
+    assert conn.execute("SELECT COALESCE(SUM(LENGTH(sgf_zlib)), 0) FROM games").fetchone()[0] == 0
+    conn.close()
+
+    st = ds.list_pack_statuses()[0]
+    assert (st.kind, st.folder_path, st.game_count, st.is_enabled) == ("folder", str(folder.resolve()), 2, True)
+
+    # New, changed and deleted files are picked up on the next load.
+    (folder / "c.sgf").write_bytes(_make_sample_sgf("FolderC", "x", "1d", "1d"))
+    (folder / "a.sgf").unlink()
+    assert ds.reload_all() == 2
+    assert {g.black_name for g in ds.games} == {"FolderB", "FolderC"}
+
+    # Toggle off / on like any other source; persists across a fresh collection.
+    assert ds.set_pack_enabled(pid, False) == 0
+    assert JosekiDatasetCollection(datasets_dir=ds_dir).reload_all() == 0
+    assert ds.set_pack_enabled(pid, True) == 2
+
+    # Folder disappears: its games drop out and the source is flagged, without errors.
+    moved = tmp_path / "elsewhere"
+    shutil.move(str(folder), str(moved))
+    assert ds.reload_all() == 0
+    st = ds.list_pack_statuses()[0]
+    assert st.is_available is False and st.is_enabled is False
+    shutil.move(str(moved), str(folder))
+    assert ds.reload_all() == 2
+
+    # Removing the source forgets the index but never touches the user's files.
+    ds.remove_user_folder(pid)
+    assert ds.reload_all() == 0 and not (ds_dir / f"{pid}.db").exists()
+    assert (folder / "c.sgf").exists() and ds.list_user_folders() == {}

@@ -1140,9 +1140,7 @@ msgid "deepjoseki:back"
 msgstr "Back to Game"
 
 msgid "deepjoseki:board_workspace_hint"
-msgstr ""
-"Tip: Play or place stones, then drag one or more Box+ / Box- rectangles (or "
-"Shift-drag) to highlight your region."
+msgstr "Place stones, then Shift-drag (or use Box +) to highlight a region"
 
 msgid "deepjoseki:tool:black"
 msgstr "Black"
@@ -1150,26 +1148,14 @@ msgstr "Black"
 msgid "deepjoseki:tool:white"
 msgstr "White"
 
-msgid "deepjoseki:tool:erase"
-msgstr "Erase"
-
 msgid "deepjoseki:tool:box_add"
 msgstr "Box +"
 
 msgid "deepjoseki:tool:box_sub"
 msgstr "Box -"
 
-msgid "deepjoseki:btn:undo_stone"
-msgstr "Undo"
-
-msgid "deepjoseki:btn:redo_stone"
-msgstr "Redo"
-
 msgid "deepjoseki:btn:clear_stones"
 msgstr "Clear Stones"
-
-msgid "deepjoseki:btn:undo_box"
-msgstr "Undo Box"
 
 msgid "deepjoseki:btn:clear_region"
 msgstr "Clear Box"
@@ -1186,22 +1172,10 @@ msgstr "Span Start"
 msgid "deepjoseki:btn:span_end"
 msgstr "Span End"
 
-msgid "deepjoseki:dataset_title"
-msgstr "Human Game Dataset"
-
 msgid "deepjoseki:no_datasets_loaded"
 msgstr ""
-"No games loaded yet. Click 'Download Packs...' or 'Import SGFs...' to index "
-"human games."
-
-msgid "deepjoseki:btn:download_packs"
-msgstr "Dataset Packs..."
-
-msgid "deepjoseki:btn:import_sgfs"
-msgstr "Import SGFs..."
-
-msgid "deepjoseki:filter_title"
-msgstr "Skill Filter & Symmetry Search"
+"No games in use yet. Click Import Games... to add your own SGF folders or "
+"download game packs."
 
 msgid "deepjoseki:preset:all"
 msgstr "All"
@@ -1231,19 +1205,14 @@ msgid "deepjoseki:err:empty_region"
 msgstr "Draw at least one highlight rectangle (Box + or Shift-drag) first."
 
 msgid "deepjoseki:err:no_games"
-msgstr "No dataset loaded yet — download or import human games above."
-
-msgid "deepjoseki:matches_title"
-msgstr "Matched Games & Turn Spans"
+msgstr ""
+"No games yet. Click Import Games... to add a folder or download a pack."
 
 msgid "deepjoseki:tab:pattern_search"
 msgstr "1. Pattern & Filter"
 
 msgid "deepjoseki:tab:joseki_tree"
 msgstr "2. Joseki Tree"
-
-msgid "deepjoseki:tree_controls_title"
-msgstr "Joseki Line Explorer"
 
 msgid "deepjoseki:tree_ready_hint"
 msgstr ""

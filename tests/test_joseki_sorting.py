@@ -152,13 +152,17 @@ def test_points_lost_and_smooth_bubble_ray_traced_thickness():
     g_wthick = _stub_game(12, 2, 2)
     g_wthick.init_w = solid_black_wall
 
-    mg_b = MatchedExplorerGame(g_bthick, [ValidGameTurn(MatchSpan(g_bthick, tf, 0, 0, None), 0, 1.6, 0)])
-    mg_e = MatchedExplorerGame(g_even, [ValidGameTurn(MatchSpan(g_even, tf, 0, 0, None), 0, 0.9, 1)])
-    mg_w = MatchedExplorerGame(g_wthick, [ValidGameTurn(MatchSpan(g_wthick, tf, 0, 0, None), 0, 0.1, 2)])
+    mg_b = MatchedExplorerGame(g_bthick, [ValidGameTurn(MatchSpan(g_bthick, tf, 0, 0, None), 0, 0.5, 0)])
+    mg_e = MatchedExplorerGame(g_even, [ValidGameTurn(MatchSpan(g_even, tf, 0, 0, None), 0, 0.5, 1)])
+    mg_w = MatchedExplorerGame(g_wthick, [ValidGameTurn(MatchSpan(g_wthick, tf, 0, 0, None), 0, 0.5, 2)])
     pool = [mg_e, mg_w, mg_b]
 
-    # Sort by lowest Points Lost (`loss_weight=2.0, skill_weight=0.0`) -> 0.1pt (12) > 0.9pt (11) > 1.6pt (10)
-    by_loss = sort_explorer_games(pool, JosekiSortConfig(skill_weight=0.0, loss_weight=2.0), mask_bb=mask)
+    # Listed games are always ordered by lowest points lost first, whatever the Sort By weights are.
+    mixed = [
+        MatchedExplorerGame(mg.game, [ValidGameTurn(mg.valid_turns[0].span, 0, loss, i)])
+        for i, (mg, loss) in enumerate(((mg_b, 1.6), (mg_e, 0.9), (mg_w, 0.1)))
+    ]
+    by_loss = sort_explorer_games(mixed, JosekiSortConfig(skill_weight=1.0), mask_bb=mask)
     assert [m.game.uid for m in by_loss] == [12, 11, 10]
 
     # Sort by Black Thickness -> 10 > 11 > 12

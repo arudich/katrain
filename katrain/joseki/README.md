@@ -22,15 +22,15 @@
 ## Workflow
 
 ### Step 1 — `1. Pattern & Filter`
-1. **Load Human Game Packs (`Dataset Packs...` / `Import SGFs...`):**
-   - Click **`Dataset Packs...`** to download built-in human $19 \times 19$ game packs (OGS All-Ranks `25k–5d`, KGS Dan `4d–9d`, CWI Professional `1p–9p`), toggle already-downloaded packs **ON/OFF**, or click **`Only`** to study one pack exclusively.
-   - Click **`Import SGFs...`** to index any local `.sgf`, folder, `.zip`, or `.tar.gz` archive into `~/.katrain/joseki_datasets/`.
+1. **Choose your games (`Setup` panel > `Import Games...`):**
+   - **`Your Games`** tab: click **`Add Folder...`** to use a folder of your own SGF files. Every `.sgf` in it (and its subfolders) is discovered and read where it is; files are never copied or moved, and added, changed or deleted files are picked up on the next launch. The same list shows your downloaded packs below a separator, and each source can be switched **ON/OFF** or used exclusively with **`Only`**.
+   - **`Download Packs`** tab: download built-in human $19 \times 19$ game packs (OGS All-Ranks `25k–5d`, KGS Dan `4d–9d`, CWI Professional `1p–9p`).
 2. **Place Stones & Highlight a Local Region:**
-   - Place Black/White corner stones on the board (`Play`, `Black`, `White`, `Erase`).
+   - Place Black/White corner stones on the board (`Play`, `Black`, `White`). The **Left / Right arrow keys undo and redo** stones and highlight boxes (the arrows above the board are clickable too); right-click removes a stone.
    - Draw one or more highlight rectangles (`Box +`, `Box -`, or `Shift`-drag) defining the local region where unspecified intersections must be empty.
 3. **Filter by Rank & Search:**
    - Pick a preset (`All`, `DDK`, `SDK`, `Dan`, `Pro`) or type any rank directly into `Min:` / `Max:` (e.g. `18k`, `4d`, `9p`).
-   - Click **`Find Matches`** (or jump straight to **`2. Joseki Tree`**) to match across all **16 board symmetries** (8 rotations/reflections $\times$ 2 color swaps), automatically mapped into your chosen corner orientation and stone colors.
+   - Click **`Find Matches`** (this also unlocks the **`2. Joseki Tree`** tab) to match across all **16 board symmetries** (8 rotations/reflections $\times$ 2 color swaps), automatically mapped into your chosen corner orientation and stone colors.
 
 ### Step 2 — `2. Joseki Tree`
 - **Real-Game Context:** Every position is shown on a real human game board so ladders, pincers, and whole-board influence are always concrete.
@@ -42,8 +42,8 @@
   - **Configurable `BFS:` Precompute Depth (default `1`):** Once the foreground loading bar completes, Breadth-First Search precomputes viable continuations rooted at the line currently on screen (`0` skips precompute; `1` precomputes immediate next moves & replies; `2+` runs deeper layer-by-layer BFS in the background and streams results into your Save State).
 - **Keyboard Navigation:**
   - **`Up` / `Down`:** Step through matching human games (with dynamic backfill from the full sorted pool as variations narrow).
-  - **`Left`:** Unplace joseki stones; once at the start of the joseki, keep pressing `Left` to step backward through the human game moves *leading up to* the joseki.
-  - **`Right`:** Step forward to the joseki start, re-place unplaced joseki stones, or cycle through multiple valid turns within the same game.
+  - **`Left` / `Right`:** Step one move back or forward within the game on screen: unplace or re-place joseki stones, and before the joseki start, walk through the game moves that led up to it.
+  - **`Space`:** Jump to the next sampled position in the same game. Up to four positions are sampled, evenly spaced, from the stretch of the game where the pattern fits; they are examples, not the best moments, and other turns may suit the move just as well.
 - **Handoff to Analysis Mode:** Click **`Analysis`** (or **`Open in Analysis`**) at any time to send the exact displayed game & joseki variation into KaTrain's main Analysis panel (`Play` preserves your active Play game untouched).
 
 ### Continuous Save States (`Saves...` / `~/.katrain/joseki_saves/*.jstate`)
@@ -58,7 +58,7 @@
 Expand **`Sort By >`** to combine normalized probability-bell weights across:
 - **Game Phase (`Open`, `Mid`, `End`):** Opening (`0%`), Middlegame (`50%`), or Endgame (`100%`) within each game.
 - **Player Skill (`Skill` + `Wt`):** Peaks at your chosen ideal rank (defaults to `9p × 1`).
-- **Points Lost (`Loss`):** Prioritizes `0.0pt`-loss lines (`>0`) or borderline lines (`<0`).
+- **Points lost is always applied:** the games on screen are listed by how little the best local move loses in each (ties keep the `Sort By` order), and the selected game stays selected as the list reorders.
 - **Surrounding Thickness (`Thick: B / Even / W` + `Wt`):** Continuous 2D smooth-bubble outward ray-tracing around your highlighted region (capturing stone occlusion and gaps).
 
 ---

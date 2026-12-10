@@ -348,6 +348,14 @@ class ValidGameTurn:
     turn: int
     line_loss: float
     ctx_id: int
+    # Total loss of the line if this game's best evaluated local (in-region) move is played next;
+    # `None` until at least one local candidate has been evaluated for this position.
+    best_local_loss: Optional[float] = None
+
+    @property
+    def sort_loss(self) -> float:
+        """Points lost used by the `Points lost` sort: the best the corner can do from here in this game."""
+        return self.line_loss if self.best_local_loss is None else self.best_local_loss
 
 
 @dataclass
@@ -702,6 +710,7 @@ class JosekiExplorerSession:
         self._next_ctx_id: int = 0
         self._ordered_game_spans: List[Tuple[int, List[MatchSpan]]] = []
         self._ordered_turn_candidates: List[Tuple[BaseGameContext, float]] = []
+        self._turns_by_guid: Dict[int, List[Tuple[BaseGameContext, float]]] = {}
         self._game_contexts: Dict[Tuple[int, str], List[BaseGameContext]] = {}
         self._using_ai_matches: bool = bool(self._ai_matches)
 
@@ -803,6 +812,7 @@ class JosekiExplorerSession:
         from katrain.joseki.sorting import maybe_get_tracer
 
         self._ordered_turn_candidates.clear()
+        self._turns_by_guid = {}
         if not self._ordered_game_spans:
             return
 
@@ -840,6 +850,9 @@ class JosekiExplorerSession:
 
         raw_items.sort(key=lambda item: item[0])
         self._ordered_turn_candidates = [(ctx, sc) for _k, ctx, sc in raw_items]
+        self._turns_by_guid = {}
+        for ctx, sc in self._ordered_turn_candidates:
+            self._turns_by_guid.setdefault(ctx.span.game.uid, []).append((ctx, sc))
 
     def _get_game_contexts_unlocked(
         self,
@@ -1470,6 +1483,21 @@ class JosekiExplorerSession:
                     frontier_steps.append((ctx, needed_step))
 
         top_guids = passed_guids_order[:target_games]
+
+        # Other sampled positions of the games that made the list. The walk above stops once enough games are
+        # found, so with a phase-weighted sort (where a game's later turns score far lower than its first)
+        # those later turns were never reached and every game showed a single moment.
+        for guid in top_guids:
+            have = {id(c) for c, _e, _s in passed_by_guid[guid]}
+            for ctx, t_score in self._turns_by_guid.get(guid, ()):
+                if id(ctx) in have:
+                    continue
+                st, ent, needed_step = self._classify_ctx_unlocked(ctx, seq_key, tol)
+                if st == _GAME_PASSED and ent is not None:
+                    passed_by_guid[guid].append((ctx, ent, t_score))
+                if needed_step is not None and st in (_GAME_PASSED, _GAME_PENDING):
+                    frontier_steps.append((ctx, needed_step))
+
         passed_games = [(guid, game_by_guid[guid], passed_by_guid[guid]) for guid in top_guids]
         return passed_games, frontier_steps, len(scanned_guids)
 
@@ -1520,10 +1548,12 @@ class JosekiExplorerSession:
         surviving: List[Tuple[BaseGameContext, NodeEvalCacheEntry]] = []
 
         use_turn_scores = self._has_explicit_sort_config and self.sort_config.uses_turn_specific_signals
+        vt_by_ctx: Dict[int, ValidGameTurn] = {}
         for _guid, game_obj, ctx_entries in passed_games:
             scored_turns: List[Tuple[float, ValidGameTurn]] = []
             for ctx, ent, t_score in ctx_entries:
                 vt = ValidGameTurn(span=ctx.span, turn=ctx.turn, line_loss=ent.cumulative_loss, ctx_id=ctx.ctx_id)
+                vt_by_ctx[id(ctx)] = vt
                 scored_turns.append((t_score, vt))
                 surviving.append((ctx, ent))
             if use_turn_scores:
@@ -1578,6 +1608,12 @@ class JosekiExplorerSession:
                         games_evaluated.add(guid)
                         if cent is not None and cent.cumulative_loss <= tol:
                             games_passing.add(guid)
+                        if is_in_reg and cent is not None:
+                            vt_c = vt_by_ctx.get(id(ctx))
+                            if vt_c is not None and (
+                                vt_c.best_local_loss is None or cent.cumulative_loss < vt_c.best_local_loss
+                            ):
+                                vt_c.best_local_loss = cent.cumulative_loss
 
                 if is_in_reg:
                     cand_total_pairs += total_parent_games

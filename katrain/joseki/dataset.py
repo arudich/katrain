@@ -558,6 +558,15 @@ class IndexedGame:
     moves_raw: bytes
 
     @property
+    def year(self) -> Optional[int]:
+        """Year the game was played, from the SGF date (`None` when missing or unparseable)."""
+        d = self.date_str
+        if len(d) >= 4 and d[:4].isdigit():
+            y = int(d[:4])
+            return y if 1000 <= y <= 2999 else None
+        return None
+
+    @property
     def is_handicap_or_setup(self) -> bool:
         return self.handicap > 0 or self.init_b != 0 or self.init_w != 0
 
@@ -833,7 +842,9 @@ CREATE TABLE IF NOT EXISTS games (
 """
 
 
-def write_records_to_sqlite(db_path: Path, records: Iterable[ParsedGameRecord], pack_label: str = "") -> int:
+def write_records_to_sqlite(
+    db_path: Path, records: Iterable[ParsedGameRecord], pack_label: str = "", store_sgf: bool = True
+) -> int:
     """Insert parsed game records into `db_path` (creating schema if needed). Returns newly inserted count."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
@@ -868,7 +879,7 @@ def write_records_to_sqlite(db_path: Path, records: Iterable[ParsedGameRecord], 
                     _int_to_bb_bytes(rec.ever_w),
                     rec.turn_diffs,
                     rec.moves_raw,
-                    zlib.compress(rec.sgf_bytes, level=6),
+                    zlib.compress(rec.sgf_bytes, level=6) if store_sgf else b"",
                 )
             )
             if len(batch) >= 500:
@@ -970,6 +981,97 @@ class DatasetPackStatus:
     is_downloaded: bool
     is_enabled: bool
     game_count: int
+    kind: str = "download"  # "folder" (user folder, SGFs read in place), "imported" (local copy) or "download"
+    folder_path: str = ""
+    is_available: bool = True  # False when a user folder can no longer be found
+
+
+USER_FOLDER_ID_PREFIX = "folder_"
+
+
+def sync_folder_index(
+    folder: Path,
+    db_path: Path,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> Tuple[int, int, int]:
+    """Bring the search index for a user SGF folder up to date. Returns `(sgf_files, added, removed)`.
+
+    The SGF files stay where they are and are never copied: the index only holds the per-game search
+    data (players, ranks, moves as bitboards). Unchanged files are skipped by modification time and
+    size, so re-syncing an unchanged folder only costs a directory walk.
+    """
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("CREATE TABLE IF NOT EXISTS files (source_key TEXT PRIMARY KEY, mtime REAL, size INTEGER)")
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('label', ?)", (folder.name or str(folder),))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('folder_path', ?)", (str(folder),))
+        conn.commit()
+        known = {k: (m, sz) for k, m, sz in conn.execute("SELECT source_key, mtime, size FROM files")}
+    finally:
+        conn.close()
+
+    on_disk: Dict[str, Tuple[float, int]] = {}
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for fname in sorted(files):
+            if fname.lower().endswith(".sgf") and not fname.startswith("."):
+                fpath = os.path.join(root, fname)
+                try:
+                    st = os.stat(fpath)
+                except OSError:
+                    continue
+                on_disk[fpath] = (st.st_mtime, st.st_size)
+
+    changed = [k for k, v in on_disk.items() if known.get(k) != v]
+    removed = [k for k in known if k not in on_disk]
+    stale = [*removed, *[k for k in changed if k in known]]
+
+    if stale:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            for i in range(0, len(stale), 500):
+                chunk = stale[i : i + 500]
+                marks = ",".join("?" * len(chunk))
+                conn.execute(f"DELETE FROM games WHERE source_key IN ({marks})", chunk)
+                conn.execute(f"DELETE FROM files WHERE source_key IN ({marks})", chunk)
+            conn.commit()
+        finally:
+            conn.close()
+
+    added = 0
+    if changed:
+        done: List[Tuple[str, float, int]] = []
+
+        def _records() -> Iterable[ParsedGameRecord]:
+            for idx, fpath in enumerate(changed):
+                if progress_cb and idx % 100 == 0:
+                    progress_cb(idx, len(changed))
+                try:
+                    raw = Path(fpath).read_bytes()
+                except OSError:
+                    continue
+                # Remember every file we looked at, including ones that are not usable 19x19 games,
+                # so they are not re-read on every sync.
+                done.append((fpath, *on_disk[fpath]))
+                try:
+                    rec = parse_sgf_mainline_fast(raw, source_key=fpath)
+                except Exception:
+                    rec = None
+                if rec is not None:
+                    yield rec
+
+        added = write_records_to_sqlite(db_path, _records(), store_sgf=False)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executemany("INSERT OR REPLACE INTO files (source_key, mtime, size) VALUES (?, ?, ?)", done)
+            conn.commit()
+        finally:
+            conn.close()
+        if progress_cb:
+            progress_cb(len(changed), len(changed))
+    return len(on_disk), added, len(removed)
 
 
 class JosekiDatasetCollection:
@@ -987,6 +1089,68 @@ class JosekiDatasetCollection:
 
     def _selection_prefs_path(self) -> Path:
         return self.datasets_dir / "pack_selection.json"
+
+    # --- User folders: SGF files are discovered and read in place, never copied ---
+
+    def _user_folders_path(self) -> Path:
+        return self.datasets_dir / "user_folders.json"
+
+    def list_user_folders(self) -> Dict[str, str]:
+        """Return `{pack_id: absolute folder path}` for every registered user folder."""
+        try:
+            data = json.loads(self._user_folders_path().read_text(encoding="utf-8"))
+            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_user_folders(self, folders: Dict[str, str]) -> None:
+        self.datasets_dir.mkdir(parents=True, exist_ok=True)
+        self._user_folders_path().write_text(json.dumps(folders, indent=2), encoding="utf-8")
+
+    def add_user_folder(self, folder: Path) -> str:
+        """Register `folder` (idempotent). Returns its pack id; call `reload_all()` to index and load it."""
+        import hashlib
+
+        resolved = str(Path(folder).expanduser().resolve())
+        folders = self.list_user_folders()
+        for pid, path in folders.items():
+            if path == resolved:
+                return pid
+        pid = USER_FOLDER_ID_PREFIX + hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:10]
+        folders[pid] = resolved
+        self._save_user_folders(folders)
+        self.disabled_pack_ids.discard(pid)
+        self._save_selection_prefs()
+        return pid
+
+    def remove_user_folder(self, pack_id: str) -> None:
+        """Forget a user folder and delete its search index. The folder and its SGF files are not touched."""
+        folders = self.list_user_folders()
+        if pack_id not in folders:
+            return
+        del folders[pack_id]
+        self._save_user_folders(folders)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                Path(str(self.datasets_dir / f"{pack_id}.db") + suffix).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.disabled_pack_ids.discard(pack_id)
+        self._save_selection_prefs()
+
+    def sync_user_folders(self, progress_cb: Optional[Callable[[str, int, int], None]] = None) -> None:
+        """Re-discover SGF files in every enabled, reachable user folder (cheap when nothing changed)."""
+        for pid, path in self.list_user_folders().items():
+            if pid in self.disabled_pack_ids or not os.path.isdir(path):
+                continue
+            try:
+                sync_folder_index(
+                    Path(path),
+                    self.datasets_dir / f"{pid}.db",
+                    progress_cb=(lambda d, t, _n=Path(path).name: progress_cb(_n, d, t)) if progress_cb else None,
+                )
+            except Exception:
+                continue
 
     def _load_selection_prefs(self) -> None:
         p = self._selection_prefs_path()
@@ -1025,7 +1189,9 @@ class JosekiDatasetCollection:
                 cnt = int(cnt_row[0]) if cnt_row else 0
                 lbl = ""
                 try:
-                    m_row = conn.execute("SELECT value FROM meta WHERE key = 'pack_label'").fetchone()
+                    m_row = conn.execute(
+                        "SELECT value FROM meta WHERE key IN ('label', 'pack_label') ORDER BY key LIMIT 1"
+                    ).fetchone()
                     if m_row and m_row[0]:
                         lbl = str(m_row[0])
                 except sqlite3.Error:
@@ -1039,9 +1205,32 @@ class JosekiDatasetCollection:
             return (0, "")
 
     def list_pack_statuses(self) -> List[DatasetPackStatus]:
-        """Return combined status of all built-in packs + any additional `.db` packs on disk."""
+        """Return user folders first, then other locally imported packs, then built-in download packs."""
         seen_ids: Set[str] = set()
         out: List[DatasetPackStatus] = []
+
+        for pid, path in self.list_user_folders().items():
+            seen_ids.add(pid)
+            db_p = self.datasets_dir / f"{pid}.db"
+            cnt, _lbl = self._inspect_db_file(db_p)
+            available = os.path.isdir(path)
+            out.append(
+                DatasetPackStatus(
+                    pack_id=pid,
+                    title=Path(path).name or path,
+                    description=path,
+                    db_path=db_p,
+                    builtin_pack=None,
+                    is_downloaded=True,
+                    is_enabled=available and pid not in self.disabled_pack_ids,
+                    game_count=cnt,
+                    kind="folder",
+                    folder_path=path,
+                    is_available=available,
+                )
+            )
+        imported: List[DatasetPackStatus] = []
+        builtin: List[DatasetPackStatus] = []
 
         for bp in BUILTIN_DATASET_PACKS:
             seen_ids.add(bp.pack_id)
@@ -1049,7 +1238,7 @@ class JosekiDatasetCollection:
             cnt, _lbl = self._inspect_db_file(db_p)
             downloaded = cnt > 0
             enabled = downloaded and (bp.pack_id not in self.disabled_pack_ids)
-            out.append(
+            builtin.append(
                 DatasetPackStatus(
                     pack_id=bp.pack_id,
                     title=bp.title,
@@ -1071,19 +1260,20 @@ class JosekiDatasetCollection:
                 if cnt <= 0:
                     continue
                 enabled = pid not in self.disabled_pack_ids
-                out.append(
+                imported.append(
                     DatasetPackStatus(
                         pack_id=pid,
                         title=lbl or f"Imported Pack: {pid}",
-                        description=f"Local dataset file ({db_file.name})",
+                        description=f"Imported copy ({db_file.name})",
                         db_path=db_file,
                         builtin_pack=None,
                         is_downloaded=True,
                         is_enabled=enabled,
                         game_count=cnt,
+                        kind="imported",
                     )
                 )
-        return out
+        return [*out, *imported, *builtin]
 
     def set_pack_enabled(self, pack_id: str, enabled: bool) -> int:
         if enabled:
@@ -1116,14 +1306,21 @@ class JosekiDatasetCollection:
     def get_game_by_id(self, game_id: str) -> Optional[IndexedGame]:
         return self.games_by_id.get(game_id)
 
-    def reload_all(self) -> int:
+    def reload_all(self, sync_folders: bool = True) -> int:
+        if sync_folders:
+            self.sync_user_folders()
         with self._lock:
             self._clear_unlocked()
             if not self.datasets_dir.exists():
                 return 0
+            folders = self.list_user_folders()
             for db_file in sorted(self.datasets_dir.glob("*.db")):
                 if db_file.stem in self.disabled_pack_ids:
                     continue
+                if db_file.stem.startswith(USER_FOLDER_ID_PREFIX):
+                    # A user folder's games are only used while the folder itself is still there.
+                    if not os.path.isdir(folders.get(db_file.stem, "")):
+                        continue
                 self._load_db_unlocked(db_file)
             # Interleave loaded games across rank bands so large multi-pack datasets represent
             # DDK, SDK, Dan, and Pro evenly even when a broad pattern hits `max_results`.
@@ -1249,6 +1446,8 @@ class JosekiDatasetCollection:
         progress_cb: Optional[Callable[[float], bool]] = None,
         games_subset: Optional[Sequence[IndexedGame]] = None,
         scanned_ids_out: Optional[List[str]] = None,
+        year_min: Optional[int] = None,
+        year_max: Optional[int] = None,
     ) -> Tuple[List[MatchSpan], SearchStats]:
         """Find all games and maximal turn spans `[t_start, t_end]` matching `(mask_bb, user_black_bb, user_white_bb)`."""
         t0 = time.perf_counter()
@@ -1283,6 +1482,11 @@ class JosekiDatasetCollection:
                 continue
             if not rf.matches(game.black_rank, game.white_rank):
                 continue
+            if year_min is not None or year_max is not None:
+                # A year filter is exact: games with no usable date are left out.
+                gy = game.year
+                if gy is None or (year_min is not None and gy < year_min) or (year_max is not None and gy > year_max):
+                    continue
             rank_eligible += 1
             if scanned_ids_out is not None:
                 scanned_ids_out.append(game.stable_id)
@@ -1449,15 +1653,6 @@ BUILTIN_DATASET_PACKS: Tuple[BuiltinDatasetPack, ...] = (
         kind="archive",
         url="https://homepages.cwi.nl/~aeb/go/games/games.tgz",
         default_pro=True,
-    ),
-    BuiltinDatasetPack(
-        pack_id="ogs_all_ranks",
-        title="OGS Live Ladder Quick Pack (25k-3d, ~350 recent games)",
-        description="Quick stratified sample from the live OGS 19x19 ladder.",
-        kind="ogs_ladder",
-        url="https://online-go.com/api/v1/ladders/313/players/",
-        default_pro=False,
-        target_games=360,
     ),
 )
 

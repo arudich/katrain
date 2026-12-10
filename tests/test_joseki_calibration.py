@@ -614,3 +614,84 @@ def test_explorer_pause_resume_preserves_line_and_navigation():
     assert sess.wait_idle(timeout=5.0)
     assert sess.snapshot().active_seq == [("W", (2, 15)), ("B", (3, 14)), ("W", (2, 14))]
     sess.close()
+
+
+def test_phase_weighted_sort_still_finds_every_key_moment_of_listed_games():
+    from katrain.joseki.sorting import JosekiSortConfig
+
+    mask = build_region_bb([RegionOp((0, 4, 12, 18))])
+    tf = SymmetryTransform(0, False)
+    games = [_make_indexed_game(i, f"KB{i}", f"KW{i}") for i in range(4)]
+    spans = [MatchSpan(g, tf, 4, 16, None) for g in games]
+
+    def mock_query_fn(query, cb, _err_cb):
+        vis = int(query["maxVisits"])
+        cb(
+            {
+                "id": query["id"],
+                "rootInfo": {"scoreLead": 0.0, "visits": vis},
+                "moveInfos": [{"move": "C17", "visits": 5, "scoreLead": 0.1, "order": 0}],
+            },
+            False,
+        )
+
+    # With an opening weight, each game's first turn outranks every game's later turns, so the walk
+    # fills the list from first turns alone; the later turns must still be attached as key moments.
+    sess = JosekiExplorerSession(
+        mask_bb=mask,
+        pattern_spans=spans,
+        params=ExplorerParams(max_games=2, enable_depth1_prefetch=False, max_turns_per_game=4),
+        sort_config=JosekiSortConfig(opening_weight=1.0, skill_weight=0.0),
+        first_player="W",
+        query_fn=mock_query_fn,
+    )
+    assert sess.wait_idle(timeout=5.0)
+    snap = sess.snapshot()
+    assert len(snap.matched_games) == 2
+    assert all(len(mg.valid_turns) > 1 for mg in snap.matched_games), [
+        [vt.turn for vt in mg.valid_turns] for mg in snap.matched_games
+    ]
+    sess.close()
+
+
+def test_listed_games_are_always_ordered_by_their_best_local_move():
+    from katrain.joseki.sorting import JosekiSortConfig, sort_explorer_games
+
+    mask = build_region_bb([RegionOp((0, 4, 12, 18))])
+    tf = SymmetryTransform(0, False)
+    games = [_make_indexed_game(i, f"LB{i}", f"LW{i}") for i in range(3)]
+    for i, g in enumerate(games):
+        g.komi = 5.5 + i
+    spans = [MatchSpan(g, tf, 3, 5, None) for g in games]
+    best_local = {0: 0.4, 1: 0.0, 2: 0.2}  # points the best corner move loses in each game
+
+    def mock_query_fn(query, cb, _err_cb):
+        g_idx = int(round(query["komi"] - 5.5))
+        vis = int(query["maxVisits"])
+        loss = best_local[g_idx]
+        if not query["moves"]:
+            infos = [
+                {"move": "C17", "visits": 5, "scoreLead": loss, "order": 0},
+                {"move": "D15", "visits": 4, "scoreLead": loss + 0.9, "order": 1},
+            ]
+            cb({"id": query["id"], "rootInfo": {"scoreLead": 0.0, "visits": vis}, "moveInfos": infos}, False)
+            return
+        sc = loss if query["moves"][0][1] == "C17" else loss + 0.9
+        cb({"id": query["id"], "rootInfo": {"scoreLead": sc, "visits": vis}, "moveInfos": []}, False)
+
+    cfg = JosekiSortConfig(skill_weight=1.0)  # no loss weight: ordering by loss is built in
+    sess = JosekiExplorerSession(
+        mask_bb=mask,
+        pattern_spans=spans,
+        params=ExplorerParams(enable_depth1_prefetch=False, max_turns_per_game=1),
+        sort_config=cfg,
+        first_player="W",
+        query_fn=mock_query_fn,
+    )
+    assert sess.wait_idle(timeout=5.0)
+    snap = sess.snapshot()
+    # No move has been played yet, so every game's line loss is 0: the sort must look at the best local move.
+    assert {mg.game.uid: round(mg.valid_turns[0].sort_loss, 2) for mg in snap.matched_games} == best_local
+    ordered = sort_explorer_games(snap.matched_games, cfg, mask_bb=mask)
+    assert [mg.game.uid for mg in ordered] == [1, 2, 0]
+    sess.close()
