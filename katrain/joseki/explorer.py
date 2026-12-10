@@ -379,10 +379,9 @@ class MatchedExplorerGame:
 
         br = format_rank_val(sp.mapped_black_rank)
         wr = format_rank_val(sp.mapped_white_rank)
-        extra = f" ({idx + 1}/{len(self.valid_turns)})" if len(self.valid_turns) > 1 else ""
         return (
             f"B({br}) {sp.mapped_black_name[:12]} vs W({wr}) {sp.mapped_white_name[:12]}  "
-            f"|  T{vt.turn}{extra}  |  Loss {vt.line_loss:.2f}pt"
+            f"|  T{vt.turn}  |  Loss {vt.line_loss:.2f}pt"
         )
 
 
@@ -1171,13 +1170,18 @@ class JosekiExplorerSession:
             return 0
         seq_key: SeqKey = tuple(self.full_seq[: self.cursor])
         tol = self.params.max_line_points_lost
+        # Timeline checks still waiting are dropped and queued afresh in priority order. Otherwise each
+        # new batch would jump ahead of the ones already waiting, and the early, widely spread checks
+        # (such as the far end of the stretch) would keep being pushed back.
+        if any(j.is_span_scan for j in self._prefetch_jobs):
+            self._prefetch_jobs = deque(j for j in self._prefetch_jobs if not j.is_span_scan)
         queued = (
             {(j.board_key, j.seq_key) for j in self._pending_jobs}
             | {(j.board_key, j.seq_key) for _t, _g, j in self._in_flight.values()}
             | {(j.board_key, j.seq_key) for j in self._prefetch_jobs}
             | {(j.board_key, j.seq_key) for _t, _g, j in self._prefetch_in_flight.values()}
         )
-        room = max(0, 2 * int(self.params.max_in_flight) - sum(1 for j in self._prefetch_jobs if j.is_span_scan))
+        room = max(1, 2 * int(self.params.max_in_flight))
         new_jobs: List[_EvalJob] = []
         # The turn under the slider first: once the line holds there, evaluate the candidate moves shown
         # on the board for that turn, so their losses appear like they do for a listed position.

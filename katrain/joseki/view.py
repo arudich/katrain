@@ -70,6 +70,16 @@ from katrain.joseki.sorting import (
     sort_pattern_spans,
 )
 from katrain.joseki.symmetry import BOARD_SIZE, bb_to_coords, coord_to_gtp
+from katrain.joseki.timeline import (
+    NAV_HOLD_DELAY_SEC,
+    NAV_KEYS,
+    NAV_REPEAT_SEC,
+    NavHold,
+    nav_action,
+    next_viable_turn,
+    snap_to_joseki_turn,
+    viable_turns,
+)
 
 
 class JosekiProgressBar(Widget):
@@ -1840,10 +1850,8 @@ class DeepJosekiScreen(Screen):
         self._custom_anchor: Optional[Tuple[str, MatchSpan, int]] = None
         self._timeline_key: Optional[Tuple] = None
         self._timeline_turns: List[int] = []
-        self._nav_hold_key: Optional[str] = None
+        self._nav_hold = NavHold()
         self._nav_hold_event = None
-        self._nav_hold_started: float = 0.0
-        self._nav_hold_seen: float = 0.0
         self._highlight_opacity_setup: float = 1.0
         self._highlight_opacity_tree: float = 0.45  # Default to Light (45%) in Joseki Tree view!
         self._tooltip_window_bound: bool = False
@@ -2347,60 +2355,55 @@ class DeepJosekiScreen(Screen):
         anchor, sess = self._current_anchor(), self.explorer_session
         if anchor is None or sess is None or self.active_stage_tab != "tree":
             return
-        oks = sorted(t for t, v in sess.span_status().items() if v == "ok")
-        if not oks:
-            return
         shown = anchor[2] + self.explorer_pre_offset
-        if delta > 0:
-            nxt = next((t for t in oks if t > shown), oks[0])
-        else:
-            nxt = next((t for t in reversed(oks) if t < shown), oks[-1])
+        nxt = next_viable_turn(viable_turns(sess.span_status()), shown, delta)
+        if nxt is None:
+            return
         if nxt != shown or self.explorer_pre_offset != 0:
             self.explorer_seek_turn(nxt)
 
-    NAV_HOLD_DELAY_SEC = 0.25  # how long W / S / A / D must be held before it starts repeating
-    NAV_REPEAT_SEC = 0.03  # pace once it repeats (the same for all four keys)
-
     def _nav_step(self, key: str, shift: bool = False) -> None:
-        if key in ("w", "s"):
-            self.explorer_step_game_turn((1 if key == "w" else -1) * (10 if shift else 1))
+        action = nav_action(key, shift)
+        if action is None:
+            return
+        kind, amount = action
+        if kind == "game":
+            self.explorer_step_game_turn(amount)
         else:
-            self.explorer_step_viable_turn(-1 if key == "a" else 1)
+            self.explorer_step_viable_turn(amount)
 
-    def _start_nav_hold(self, key: str, shift: bool) -> None:
-        """Step once now, then keep stepping while the key stays down.
+    def _start_nav_repeat(self, key: str, shift: bool) -> None:
+        """A navigation key was pressed: step once now, then keep stepping while it stays down.
 
         Our own timer is used instead of the keyboard's auto-repeat so the delay and pace are the same
-        for every key and on every computer; the keyboard's repeated key-down events are ignored.
+        for every key and on every computer (the rules live in `timeline.NavHold`).
         """
-        self._stop_nav_hold()
-        self._nav_hold_key = key
-        self._nav_hold_started = time.time()
+        self._cancel_nav_repeat()
         self._nav_step(key, shift)
 
         def tick(_dt):
-            # Safety net for a missed key-up (e.g. the window lost focus): a held key keeps sending
-            # key-down events, so if they have stopped arriving the key is no longer down.
-            now = time.time()
-            if now - self._nav_hold_started > 1.5 and now - self._nav_hold_seen > 0.75:
-                self._stop_nav_hold()
+            if not self._nav_hold.should_repeat(time.time()):
+                self._cancel_nav_repeat()
                 return
             self._nav_step(key, shift)
 
         def begin(_dt):
-            self._nav_hold_event = Clock.schedule_interval(tick, self.NAV_REPEAT_SEC)
+            self._nav_hold_event = Clock.schedule_interval(tick, NAV_REPEAT_SEC)
 
-        self._nav_hold_event = Clock.schedule_once(begin, self.NAV_HOLD_DELAY_SEC)
+        self._nav_hold_event = Clock.schedule_once(begin, NAV_HOLD_DELAY_SEC)
 
-    def _stop_nav_hold(self) -> None:
+    def _cancel_nav_repeat(self) -> None:
         if self._nav_hold_event is not None:
             self._nav_hold_event.cancel()
             self._nav_hold_event = None
-        self._nav_hold_key = None
+
+    def _stop_nav_hold(self) -> None:
+        self._nav_hold.release()
+        self._cancel_nav_repeat()
 
     def on_key_up(self, keycode) -> None:
-        if keycode[1] == self._nav_hold_key:
-            self._stop_nav_hold()
+        if self._nav_hold.key_up(keycode[1]):
+            self._cancel_nav_repeat()
 
     def press_nav_key(self, key: str) -> None:
         """A clickable key cap above the board: behaves exactly like pressing that key."""
@@ -2424,12 +2427,11 @@ class DeepJosekiScreen(Screen):
             if key == "right":
                 self.explorer_step_right(step=10 if shift else 1)
                 return True
-            if key in ("w", "s", "a", "d"):
+            if key in NAV_KEYS:
                 # W / S: one turn forward / back through the game. A / D: previous / next turn where the
-                # line works. All four repeat the same way while held (see `_start_nav_hold`).
-                self._nav_hold_seen = time.time()
-                if self._nav_hold_key != key:
-                    self._start_nav_hold(key, shift)
+                # line works. All four repeat the same way while held (see `_start_nav_repeat`).
+                if self._nav_hold.key_down(key, time.time()):
+                    self._start_nav_repeat(key, shift)
                 return True
             if key in ("up", "down") and self.explorer_matched_games:
                 delta = -1 if key == "up" else 1
@@ -4624,12 +4626,8 @@ class DeepJosekiScreen(Screen):
         mg, span, a_turn = anchor
         turn = max(0, min(int(mg.game.num_turns), int(turn)))
         elig = self._timeline_turns
-        if snap and elig and turn not in elig:
-            # Inside the stretch where the pattern fits, snap to the nearest turn the joseki applies to
-            # (the first player's turn) instead of showing the bare position after the opponent's move.
-            near = min(elig, key=lambda t: (abs(t - turn), t))
-            if abs(near - turn) <= 1 and min(elig) - 1 <= turn <= max(elig) + 1:
-                turn = near
+        if snap:
+            turn = snap_to_joseki_turn(turn, elig)
         new_span = sess.span_for_scan_turn(turn) if turn in elig else None
         if new_span is not None:
             self._custom_anchor = (mg.game.stable_id, new_span, turn)
